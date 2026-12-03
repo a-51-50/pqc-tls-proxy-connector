@@ -1,0 +1,277 @@
+use clap::Parser;
+use serde::Deserialize;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+use thiserror::Error;
+use url::Url;
+use zeroize::Zeroizing;
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pqc-tls-proxy-connector",
+    version,
+    about = "Fail-closed hybrid TLS 1.3 reverse proxy for OriginTrail DKG V10"
+)]
+pub struct Cli {
+    /// Optional TOML config file. CLI flags override file values.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Local listen address. Default: 127.0.0.1:8900.
+    #[arg(long)]
+    pub listen: Option<String>,
+
+    /// Upstream DKG HTTPS base URL, e.g. https://dkg.example.com:9200.
+    #[arg(long)]
+    pub upstream: Option<String>,
+
+    /// Allow X25519 fallback for a transition period. Off by default.
+    #[arg(long)]
+    pub allow_legacy_tls: bool,
+
+    /// Additional PEM CA bundle for a private DKG deployment.
+    #[arg(long)]
+    pub ca_file: Option<PathBuf>,
+
+    /// Optional SHA-256 pin of the upstream leaf certificate SPKI (64 hex chars).
+    #[arg(long)]
+    pub upstream_spki_sha256: Option<String>,
+
+    /// Upstream DKG bearer token. Prefer the environment variable.
+    #[arg(long, env = "DKG_BEARER_TOKEN", hide_env_values = true)]
+    pub bearer_token: Option<String>,
+
+    /// Optional local client token, required as X-PQC-Proxy-Token.
+    #[arg(long, env = "DKG_PQC_PROXY_CLIENT_TOKEN", hide_env_values = true)]
+    pub client_token: Option<String>,
+
+    /// Explicitly run without upstream bearer auth (local development only).
+    #[arg(long)]
+    pub no_upstream_auth: bool,
+
+    /// Maximum buffered request/response body size in bytes (default 10 MiB).
+    #[arg(long)]
+    pub max_body_bytes: Option<usize>,
+
+    /// Per-request upstream timeout in seconds (default 30).
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+
+    /// Print the resolved, redacted configuration and exit.
+    #[arg(long)]
+    pub print_config: bool,
+}
+
+#[derive(Clone)]
+pub struct ProxyConfig {
+    pub listen: SocketAddr,
+    pub upstream: Url,
+    pub allow_legacy_tls: bool,
+    pub ca_file: Option<PathBuf>,
+    pub upstream_spki_sha256: Option<String>,
+    pub bearer_token: Option<Zeroizing<String>>,
+    pub client_token: Option<Zeroizing<String>>,
+    pub max_body_bytes: usize,
+    pub timeout: Duration,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("listen", &self.listen)
+            .field("upstream", &self.upstream.as_str())
+            .field("allow_legacy_tls", &self.allow_legacy_tls)
+            .field("ca_file", &self.ca_file)
+            .field("upstream_spki_sha256", &self.upstream_spki_sha256)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "client_token",
+                &self.client_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl ProxyConfig {
+    pub fn from_cli(cli: Cli) -> Result<Self, ConfigError> {
+        let file = match &cli.config {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)?;
+                toml::from_str::<FileConfig>(&text)?
+            }
+            None => FileConfig::default(),
+        };
+
+        let listen_raw = cli
+            .listen
+            .or(file.listen)
+            .unwrap_or_else(|| "127.0.0.1:8900".to_string());
+        let listen: SocketAddr = listen_raw
+            .parse()
+            .map_err(|error| ConfigError::InvalidListen(listen_raw.clone(), error))?;
+
+        let upstream_raw = cli
+            .upstream
+            .or(file.upstream)
+            .ok_or(ConfigError::MissingUpstream)?;
+        let upstream = Url::parse(&upstream_raw)
+            .map_err(|error| ConfigError::InvalidUpstream(upstream_raw.clone(), error))?;
+        if upstream.scheme() != "https" {
+            return Err(ConfigError::InsecureUpstream(upstream_raw));
+        }
+        if upstream.query().is_some() || upstream.fragment().is_some() {
+            return Err(ConfigError::UpstreamHasQuery(upstream_raw));
+        }
+
+        let allow_legacy_tls = cli.allow_legacy_tls || file.allow_legacy_tls.unwrap_or(false);
+        let ca_file = cli.ca_file.or(file.ca_file);
+        if let Some(ca_file) = &ca_file {
+            if !ca_file.is_file() {
+                return Err(ConfigError::MissingCaFile(ca_file.clone()));
+            }
+        }
+
+        let upstream_spki_sha256 = cli
+            .upstream_spki_sha256
+            .or(file.upstream_spki_sha256)
+            .map(normalize_spki_pin)
+            .transpose()?;
+
+        let bearer_token = normalize_token(cli.bearer_token, "DKG_BEARER_TOKEN")?;
+        let no_upstream_auth = cli.no_upstream_auth || file.no_upstream_auth.unwrap_or(false);
+        if bearer_token.is_none() && !no_upstream_auth {
+            return Err(ConfigError::MissingBearerToken);
+        }
+        let client_token = normalize_token(cli.client_token, "DKG_PQC_PROXY_CLIENT_TOKEN")?;
+
+        let max_body_bytes = cli
+            .max_body_bytes
+            .or(file.max_body_bytes)
+            .unwrap_or(DEFAULT_MAX_BODY_BYTES);
+        if !(1024..=MAX_MAX_BODY_BYTES).contains(&max_body_bytes) {
+            return Err(ConfigError::InvalidLimit(max_body_bytes));
+        }
+
+        let timeout_secs = cli
+            .timeout_secs
+            .or(file.timeout_secs)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        if !(1..=600).contains(&timeout_secs) {
+            return Err(ConfigError::InvalidTimeout(timeout_secs));
+        }
+
+        Ok(Self {
+            listen,
+            upstream,
+            allow_legacy_tls,
+            ca_file,
+            upstream_spki_sha256,
+            bearer_token,
+            client_token,
+            max_body_bytes,
+            timeout: Duration::from_secs(timeout_secs),
+        })
+    }
+
+    pub fn redacted_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "listen": self.listen.to_string(),
+            "upstream": self.upstream.as_str(),
+            "allowLegacyTls": self.allow_legacy_tls,
+            "caFile": self.ca_file.as_ref().map(|path| path.display().to_string()),
+            "upstreamSpkiSha256": self.upstream_spki_sha256,
+            "upstreamAuth": self.bearer_token.is_some(),
+            "clientAuth": self.client_token.is_some(),
+            "maxBodyBytes": self.max_body_bytes,
+            "timeoutSecs": self.timeout.as_secs(),
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    listen: Option<String>,
+    upstream: Option<String>,
+    allow_legacy_tls: Option<bool>,
+    ca_file: Option<PathBuf>,
+    upstream_spki_sha256: Option<String>,
+    max_body_bytes: Option<usize>,
+    timeout_secs: Option<u64>,
+    no_upstream_auth: Option<bool>,
+}
+
+fn normalize_spki_pin(value: String) -> Result<String, ConfigError> {
+    let normalized = value
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(value.trim())
+        .replace(':', "")
+        .to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ConfigError::InvalidSpkiPin(value));
+    }
+    Ok(normalized)
+}
+
+fn normalize_token(
+    value: Option<String>,
+    name: &str,
+) -> Result<Option<Zeroizing<String>>, ConfigError> {
+    match value {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::EmptyToken(name.to_string()));
+            }
+            if trimmed.contains('\r') || trimmed.contains('\n') {
+                return Err(ConfigError::InvalidToken(name.to_string()));
+            }
+            Ok(Some(Zeroizing::new(trimmed.to_string())))
+        }
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("TOML config error: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid listen address {0}: {1}")]
+    InvalidListen(String, std::net::AddrParseError),
+    #[error("an upstream HTTPS URL is required")]
+    MissingUpstream,
+    #[error("invalid upstream URL {0}: {1}")]
+    InvalidUpstream(String, url::ParseError),
+    #[error("upstream must use HTTPS, got {0}")]
+    InsecureUpstream(String),
+    #[error("upstream URL must not contain a query or fragment: {0}")]
+    UpstreamHasQuery(String),
+    #[error("CA file does not exist or is not a file: {0}")]
+    MissingCaFile(PathBuf),
+    #[error("invalid SPKI pin (expected 64 hex chars, optional sha256: prefix): {0}")]
+    InvalidSpkiPin(String),
+    #[error("DKG_BEARER_TOKEN is required unless --no-upstream-auth is set")]
+    MissingBearerToken,
+    #[error("{0} must not be empty")]
+    EmptyToken(String),
+    #[error("{0} must not contain CR/LF")]
+    InvalidToken(String),
+    #[error("max_body_bytes must be between 1024 and {MAX_MAX_BODY_BYTES}, got {0}")]
+    InvalidLimit(usize),
+    #[error("timeout_secs must be between 1 and 600, got {0}")]
+    InvalidTimeout(u64),
+}
