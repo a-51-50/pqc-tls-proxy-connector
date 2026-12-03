@@ -43,6 +43,10 @@ pub struct Cli {
     #[arg(long)]
     pub upstream_spki_sha256: Option<String>,
 
+    /// Require the upstream leaf certificate to use an ML-DSA signature.
+    #[arg(long)]
+    pub require_pqc_cert: bool,
+
     /// Upstream DKG bearer token. Prefer the environment variable.
     #[arg(long, env = "DKG_BEARER_TOKEN", hide_env_values = true)]
     pub bearer_token: Option<String>,
@@ -75,6 +79,7 @@ pub struct ProxyConfig {
     pub allow_legacy_tls: bool,
     pub ca_file: Option<PathBuf>,
     pub upstream_spki_sha256: Option<String>,
+    pub require_pqc_cert: bool,
     pub bearer_token: Option<Zeroizing<String>>,
     pub client_token: Option<Zeroizing<String>>,
     pub max_body_bytes: usize,
@@ -89,6 +94,7 @@ impl fmt::Debug for ProxyConfig {
             .field("allow_legacy_tls", &self.allow_legacy_tls)
             .field("ca_file", &self.ca_file)
             .field("upstream_spki_sha256", &self.upstream_spki_sha256)
+            .field("require_pqc_cert", &self.require_pqc_cert)
             .field(
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
@@ -147,6 +153,7 @@ impl ProxyConfig {
             .or(file.upstream_spki_sha256)
             .map(normalize_spki_pin)
             .transpose()?;
+        let require_pqc_cert = cli.require_pqc_cert || file.require_pqc_cert.unwrap_or(false);
 
         let bearer_token = normalize_token(cli.bearer_token, "DKG_BEARER_TOKEN")?;
         let no_upstream_auth = cli.no_upstream_auth || file.no_upstream_auth.unwrap_or(false);
@@ -177,6 +184,7 @@ impl ProxyConfig {
             allow_legacy_tls,
             ca_file,
             upstream_spki_sha256,
+            require_pqc_cert,
             bearer_token,
             client_token,
             max_body_bytes,
@@ -191,6 +199,7 @@ impl ProxyConfig {
             "allowLegacyTls": self.allow_legacy_tls,
             "caFile": self.ca_file.as_ref().map(|path| path.display().to_string()),
             "upstreamSpkiSha256": self.upstream_spki_sha256,
+            "requirePqcCert": self.require_pqc_cert,
             "upstreamAuth": self.bearer_token.is_some(),
             "clientAuth": self.client_token.is_some(),
             "maxBodyBytes": self.max_body_bytes,
@@ -207,6 +216,7 @@ struct FileConfig {
     allow_legacy_tls: Option<bool>,
     ca_file: Option<PathBuf>,
     upstream_spki_sha256: Option<String>,
+    require_pqc_cert: Option<bool>,
     max_body_bytes: Option<usize>,
     timeout_secs: Option<u64>,
     no_upstream_auth: Option<bool>,
