@@ -73,9 +73,10 @@ For a full PQC TLS story, deploy a private CA with ML-DSA certificates and use
 algorithm and the leaf SubjectPublicKeyInfo algorithm to be ML-DSA-44/65/87.
 A mismatch fails with `502 PQC_CERTIFICATE_REQUIRED`.
 
-This is an experimental private-PKI path: the local test suite covers the
-negative ECDSA case and the ML-DSA OID matcher, but a positive handshake needs a
-real private ML-DSA CA and is not part of the default tests.
+This private-PKI path is covered by the integration suite: a generated
+ML-DSA-65 certificate and key are served by a local TLS 1.3 upstream and accepted
+with `--require-pqc-cert`; an ECDSA certificate is rejected. A production
+deployment still needs its own private ML-DSA CA and trust distribution.
 
 ## Run
 
@@ -181,6 +182,7 @@ TLS 1.3 servers, covering:
 - path allowlisting;
 - oversized request body rejection;
 - matching and mismatching SPKI certificate pins;
+- acceptance of a generated ML-DSA-65 certificate under `--require-pqc-cert`;
 - rejection of a classical certificate under `--require-pqc-cert`.
 
 ## Non-goals
