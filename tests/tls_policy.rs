@@ -34,12 +34,36 @@ fn make_cert() -> (
     String,
     String,
 ) {
+    make_cert_for(None)
+}
+
+fn make_mldsa_cert() -> (
+    CertificateDer<'static>,
+    PrivatePkcs8KeyDer<'static>,
+    String,
+    String,
+) {
+    make_cert_for(Some(&rcgen::PKCS_ML_DSA_65))
+}
+
+fn make_cert_for(
+    algorithm: Option<&'static rcgen::SignatureAlgorithm>,
+) -> (
+    CertificateDer<'static>,
+    PrivatePkcs8KeyDer<'static>,
+    String,
+    String,
+) {
     let mut params =
         rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
     params
         .subject_alt_names
         .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    let key_pair = rcgen::KeyPair::generate().expect("key pair");
+    let key_pair = match algorithm {
+        Some(algorithm) => rcgen::KeyPair::generate_for(algorithm),
+        None => rcgen::KeyPair::generate(),
+    }
+    .expect("key pair");
     let cert = params.self_signed(&key_pair).expect("self-signed cert");
     let ca_pem = cert.pem();
     let cert_der = cert.der().clone();
@@ -71,7 +95,24 @@ fn server_config(
 }
 
 async fn start_upstream(hybrid_only: bool, require_auth: bool) -> Upstream {
-    let (cert, key, ca_pem, spki_sha256) = make_cert();
+    start_upstream_with_cert(make_cert(), hybrid_only, require_auth).await
+}
+
+async fn start_upstream_mldsa(require_auth: bool) -> Upstream {
+    start_upstream_with_cert(make_mldsa_cert(), true, require_auth).await
+}
+
+async fn start_upstream_with_cert(
+    material: (
+        CertificateDer<'static>,
+        PrivatePkcs8KeyDer<'static>,
+        String,
+        String,
+    ),
+    hybrid_only: bool,
+    require_auth: bool,
+) -> Upstream {
+    let (cert, key, ca_pem, spki_sha256) = material;
     let acceptor = TlsAcceptor::from(server_config(cert, key, hybrid_only));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -415,6 +456,31 @@ async fn wrong_spki_pin_is_rejected() {
     assert!(
         response.contains("UPSTREAM_CERT_PIN_MISMATCH"),
         "{response}"
+    );
+}
+
+#[tokio::test]
+async fn require_pqc_cert_accepts_mldsa_certificate() {
+    let upstream = start_upstream_mldsa(false).await;
+    let (proxy, _dir, _handle) = start_proxy_with_policy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+        true,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        header(&response, "x-pqc-transport").as_deref(),
+        Some("X25519MLKEM768")
     );
 }
 
