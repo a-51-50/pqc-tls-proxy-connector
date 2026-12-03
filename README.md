@@ -68,8 +68,14 @@ upstream certificate is PQC. It reports:
 X-PQC-Auth: CERT_CHAIN_VALIDATED_PQC_AUTH_NOT_ASSERTED
 ```
 
-For a full PQC TLS story, deploy a private CA with ML-DSA certificates and add a
-policy check on the certificate's signature algorithm.
+For a full PQC TLS story, deploy a private CA with ML-DSA certificates and use
+`--require-pqc-cert`. That flag requires both the leaf certificate signature
+algorithm and the leaf SubjectPublicKeyInfo algorithm to be ML-DSA-44/65/87.
+A mismatch fails with `502 PQC_CERTIFICATE_REQUIRED`.
+
+This is an experimental private-PKI path: the local test suite covers the
+negative ECDSA case and the ML-DSA OID matcher, but a positive handshake needs a
+real private ML-DSA CA and is not part of the default tests.
 
 ## Run
 
@@ -174,7 +180,8 @@ TLS 1.3 servers, covering:
 - client token enforcement;
 - path allowlisting;
 - oversized request body rejection;
-- matching and mismatching SPKI certificate pins.
+- matching and mismatching SPKI certificate pins;
+- rejection of a classical certificate under `--require-pqc-cert`.
 
 ## Non-goals
 
