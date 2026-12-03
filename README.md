@@ -1,0 +1,184 @@
+# pqc-tls-proxy-connector
+
+Standalone, fail-closed **TLS 1.3 hybrid reverse proxy** for the OriginTrail DKG V10
+HTTP API.
+
+The proxy is deliberately narrow:
+
+- it listens on loopback by default (`127.0.0.1:8900`);
+- it forwards only `/api/*` and `/.well-known/*`;
+- it injects a scoped DKG bearer token held by the proxy, never by the agent;
+- it requires `X25519MLKEM768` (RFC 10024) in strict mode;
+- it rejects a classical-only upstream instead of silently falling back;
+- it adds `X-PQC-Transport: X25519MLKEM768` and an honest authentication note.
+
+It is **not** a DKG publisher, a second MCP server, or a generic open proxy. DKG V10
+already ships an MCP server with 33 tools; keep that MCP server and point its
+`DKG_API` at this proxy when the upstream is remote.
+
+## Why this shape
+
+The original handoff mixed three concerns: TLS transport, DKG publishing, and
+MCP tooling. They are separate:
+
+- **TLS transport:** this crate.
+- **DKG lifecycle:** `create -> write -> finalize -> share -> publish` on the
+  DKG node (`/api/knowledge-assets/...`).
+- **MCP:** `@origintrail-official/dkg-mcp` over stdio, using the DKG daemon.
+
+A reverse proxy can protect the HTTP leg without pretending that a single
+`POST /dkg/publish` exists. If you need PQC seal signing, run
+`pqc-dkg-signer` as a separate local service after `finalize` and before
+`share`/`publish`.
+
+## Strict TLS policy
+
+In strict mode the `rustls` provider is configured with **only**
+`X25519MLKEM768`, and TLS 1.3 is the only protocol. The proxy also checks
+`negotiated_key_exchange_group()` after the handshake. Session resumption and
+0-RTT are disabled.
+
+`rustls` is pinned at `0.23.48` or newer because earlier versions were affected by
+GHSA-w44r-93j7-qv28, where a server response could influence a later connection
+to fall back to classical X25519.
+
+`--allow-legacy-tls` is a bounded migration escape hatch. It adds X25519/P-256/
+P-384 to the offer and returns `X-PQC-Transport-Warning: LEGACY_ECC_ONLY` when a
+classical group is actually used. Do not enable it permanently.
+
+Optional certificate pinning:
+
+```powershell
+# SHA-256 of the leaf certificate SubjectPublicKeyInfo (hex)
+cargo run --release -- --upstream https://dkg.example.com:9200 `
+  --upstream-spki-sha256 0123...cdef
+```
+
+A mismatch fails with `502 UPSTREAM_CERT_PIN_MISMATCH`. Pinning is independent
+of the CA chain and is useful for a known DKG deployment or a private ML-DSA CA.
+
+## Certificate authentication
+
+Hybrid key exchange protects confidentiality, not the server's certificate
+signature. The public web PKI is still classical. `rustls` 0.23.44+ can validate
+ML-DSA certificates in a **private** PKI, but this proxy does not assert that the
+upstream certificate is PQC. It reports:
+
+```text
+X-PQC-Auth: CERT_CHAIN_VALIDATED_PQC_AUTH_NOT_ASSERTED
+```
+
+For a full PQC TLS story, deploy a private CA with ML-DSA certificates and add a
+policy check on the certificate's signature algorithm.
+
+## Run
+
+```powershell
+$env:DKG_BEARER_TOKEN = "scoped-agent-token"
+cargo run --release -- --upstream https://dkg.example.com:9200
+```
+
+With a private CA:
+
+```powershell
+cargo run --release -- --upstream https://dkg.internal:9200 --ca-file .\private-ca.pem
+```
+
+With a local client token:
+
+```powershell
+$env:DKG_PQC_PROXY_CLIENT_TOKEN = "local-agent-token"
+cargo run --release -- --upstream https://dkg.example.com:9200
+# Client sends: X-PQC-Proxy-Token: local-agent-token
+```
+
+`--print-config` prints the resolved configuration with secrets redacted.
+
+A TOML config can provide non-secret defaults:
+
+```toml
+listen = "127.0.0.1:8900"
+upstream = "https://dkg.example.com:9200"
+allow_legacy_tls = false
+ca_file = "C:\\certs\\dkg-ca.pem"
+max_body_bytes = 10485760
+timeout_secs = 30
+no_upstream_auth = false
+```
+
+Tokens are intentionally not accepted from the TOML file.
+
+## Health and metrics
+
+```text
+GET /health
+GET /metrics
+```
+
+`/health` reports mode, upstream, TLS 1.3-only, KX groups, auth presence and
+limits. `/metrics` exposes Prometheus-style counters. Neither endpoint is
+proxied upstream.
+
+## DKG V10 integration
+
+```text
+[agent / MCP server]
+        |
+        | HTTP, loopback
+        v
+[pqc-tls-proxy-connector]
+        |
+        | TLS 1.3 + X25519MLKEM768, certificate validation
+        v
+[remote DKG V10 node]
+   POST /api/knowledge-assets
+   POST /api/knowledge-assets/{name}/wm/write
+   POST /api/knowledge-assets/{name}/wm/finalize
+   POST /api/knowledge-assets/{name}/swm/share
+   POST /api/knowledge-assets/{name}/vm/publish
+```
+
+The proxy forwards the DKG status codes, including `202` async jobs, `207`,
+`409`, `413`, `429` and `503`. The caller must still follow the DKG job/recovery
+contract; the proxy is not a publish orchestrator.
+
+## Security properties and limits
+
+- Loopback bind by default; no CONNECT, no absolute-form proxy, no arbitrary
+  upstream.
+- Incoming `Authorization`, `Host`, hop-by-hop headers and proxy headers are
+  stripped; the upstream token is injected.
+- Request body limit and upstream response body limit (default 10 MiB).
+- Per-request timeout (default 30 s).
+- Client token comparison is constant-time.
+- Full request/response bodies are buffered. Streaming/SSE is out of scope for
+  this version; add a streaming path only with explicit backpressure tests.
+- TLS termination topology matters: if a CDN terminates TLS before the DKG
+  origin, the CDN-to-origin leg is not protected by this proxy.
+
+## Tests
+
+```powershell
+cargo test
+```
+
+The integration suite generates a private CA/leaf certificate and runs real
+TLS 1.3 servers, covering:
+
+- strict hybrid upstream success and auth injection;
+- POST body forwarding to a DKG lifecycle route;
+- upstream `409` status/body preservation;
+- strict rejection of an X25519-only upstream with `PQC_HANDSHAKE_REQUIRED`;
+- legacy mode allowing X25519 with `LEGACY_ECC_ONLY`;
+- health reporting;
+- client token enforcement;
+- path allowlisting;
+- oversized request body rejection;
+- matching and mismatching SPKI certificate pins.
+
+## Non-goals
+
+- No PQC signing of Knowledge Assets; use `pqc-dkg-signer`.
+- No DKG MCP tool reimplementation.
+- No on-chain verification or wallet keys.
+- No claim that hybrid KEX equals full post-quantum TLS authentication.
