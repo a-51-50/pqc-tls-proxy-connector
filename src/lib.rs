@@ -1,0 +1,58 @@
+#![forbid(unsafe_code)]
+//! Fail-closed hybrid TLS 1.3 reverse proxy for the OriginTrail DKG V10 HTTP API.
+//!
+//! Scope is intentionally narrow: this crate is the transport/auth edge, not a
+//! second MCP tool surface and not a DKG publisher. It forwards `/api/*` and
+//! `/.well-known/*` to a fixed HTTPS upstream, injects a scoped DKG bearer
+//! token, and refuses to use an upstream connection that did not negotiate
+//! `X25519MLKEM768` in strict mode.
+
+pub mod config;
+pub mod error;
+pub mod proxy;
+pub mod upstream;
+
+pub use config::{Cli, ProxyConfig};
+pub use error::ProxyError;
+pub use proxy::{router, AppState, Metrics};
+pub use upstream::UpstreamTarget;
+
+use std::sync::Arc;
+use tracing::{info, warn};
+
+pub async fn build_state(config: ProxyConfig) -> Result<Arc<AppState>, ProxyError> {
+    let target = UpstreamTarget::from_url(&config.upstream)?;
+    let client_config = upstream::build_client_config(&config)?;
+    Ok(Arc::new(AppState {
+        config: Arc::new(config),
+        client_config,
+        target,
+        metrics: Arc::new(Metrics::default()),
+    }))
+}
+
+pub async fn serve(config: ProxyConfig) -> Result<(), ProxyError> {
+    let listen = config.listen;
+    let mode = if config.allow_legacy_tls {
+        "legacy_allowed"
+    } else {
+        "strict_pqc"
+    };
+    let state = build_state(config).await?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(ProxyError::Io)?;
+    let actual = listener.local_addr().map_err(ProxyError::Io)?;
+    info!(
+        listen = %actual,
+        upstream = %state.target.authority,
+        mode,
+        "pqc TLS proxy listening"
+    );
+    if state.config.allow_legacy_tls {
+        warn!("legacy TLS fallback is enabled; only use this for a bounded migration window");
+    }
+    axum::serve(listener, router(state))
+        .await
+        .map_err(ProxyError::Io)
+}
