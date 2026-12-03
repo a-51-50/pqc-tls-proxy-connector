@@ -1,0 +1,11 @@
+# Non-secret defaults for pqc-tls-proxy-connector.
+# Tokens come from DKG_BEARER_TOKEN and DKG_PQC_PROXY_CLIENT_TOKEN only.
+
+listen = "127.0.0.1:8900"
+upstream = "https://dkg.example.com:9200"
+allow_legacy_tls = false
+# ca_file = "C:\\certs\\dkg-ca.pem"
+# upstream_spki_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+max_body_bytes = 10485760
+timeout_secs = 30
+no_upstream_auth = false
