@@ -1,0 +1,201 @@
+use crate::config::ProxyConfig;
+use crate::error::ProxyError;
+use http::Uri;
+use rustls::client::Resumption;
+use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+pub const PQC_GROUP: &str = "X25519MLKEM768";
+
+#[derive(Debug, Clone)]
+pub struct UpstreamTarget {
+    pub host: String,
+    pub port: u16,
+    pub authority: String,
+    pub base_path: String,
+}
+
+impl UpstreamTarget {
+    pub fn from_url(url: &Url) -> Result<Self, ProxyError> {
+        if url.scheme() != "https" {
+            return Err(ProxyError::Config("upstream must use https://".to_string()));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| ProxyError::Config("upstream URL has no host".to_string()))?
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| ProxyError::Config("upstream URL has no port".to_string()))?;
+        let authority_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let authority = if port == 443 {
+            authority_host
+        } else {
+            format!("{authority_host}:{port}")
+        };
+        let base_path = url.path().trim_end_matches('/').to_string();
+        Ok(Self {
+            host,
+            port,
+            authority,
+            base_path,
+        })
+    }
+
+    pub fn request_uri(&self, path_and_query: &str) -> Result<Uri, ProxyError> {
+        if !path_and_query.starts_with('/') {
+            return Err(ProxyError::BadRequest(
+                "request target must be an origin-form path".to_string(),
+            ));
+        }
+        let full = format!("{}{}", self.base_path, path_and_query);
+        Uri::try_from(full)
+            .map_err(|error| ProxyError::BadRequest(format!("invalid upstream URI: {error}")))
+    }
+}
+
+pub struct UpstreamConnection {
+    pub stream: TlsStream<TcpStream>,
+    pub group: String,
+}
+
+/// Builds a rustls client that offers only TLS 1.3 and, in strict mode, only
+/// X25519MLKEM768. This is deliberately stronger than "prefer PQ": a server
+/// that cannot negotiate the hybrid group fails the handshake instead of
+/// silently falling back to X25519.
+pub fn build_client_config(config: &ProxyConfig) -> Result<Arc<ClientConfig>, ProxyError> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Some(ca_file) = &config.ca_file {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(ca_file)?);
+        let certs = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+        if certs.is_empty() {
+            return Err(ProxyError::Config(format!(
+                "CA file {} contains no certificates",
+                ca_file.display()
+            )));
+        }
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|error| ProxyError::Config(format!("invalid CA certificate: {error}")))?;
+        }
+    }
+
+    if roots.is_empty() {
+        return Err(ProxyError::Config(
+            "no trust roots are configured".to_string(),
+        ));
+    }
+
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = if config.allow_legacy_tls {
+        vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
+    } else {
+        vec![X25519MLKEM768]
+    };
+
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| ProxyError::Config(format!("TLS 1.3 config: {error}")))?;
+    let mut client = builder.with_root_certificates(roots).with_no_client_auth();
+    client.resumption = Resumption::disabled();
+    client.enable_early_data = false;
+    client.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(client))
+}
+
+pub async fn connect_upstream(
+    config: &ProxyConfig,
+    client_config: Arc<ClientConfig>,
+    target: &UpstreamTarget,
+) -> Result<UpstreamConnection, ProxyError> {
+    let address_host = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]", target.host)
+    } else {
+        target.host.clone()
+    };
+    let address = format!("{}:{}", address_host, target.port);
+    let tcp = timeout(config.timeout, TcpStream::connect(&address))
+        .await
+        .map_err(|_| ProxyError::Timeout)?
+        .map_err(ProxyError::Io)?;
+    let _ = tcp.set_nodelay(true);
+
+    let server_name = ServerName::try_from(target.host.clone())
+        .map_err(|error| ProxyError::Config(format!("invalid upstream server name: {error}")))?;
+    let tls = timeout(
+        config.timeout,
+        TlsConnector::from(client_config).connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| ProxyError::Timeout)?
+    .map_err(|error| {
+        if config.allow_legacy_tls {
+            ProxyError::TlsHandshake(error.to_string())
+        } else {
+            ProxyError::PqcRequired(format!("strict hybrid TLS handshake failed: {error}"))
+        }
+    })?;
+
+    let group = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| format!("{:?}", group.name()))
+        .ok_or_else(|| ProxyError::PqcRequired("no negotiated key exchange group".to_string()))?;
+
+    if !config.allow_legacy_tls && group != PQC_GROUP {
+        return Err(ProxyError::PqcRequired(group));
+    }
+
+    if let Some(expected_pin) = &config.upstream_spki_sha256 {
+        let leaf = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .ok_or_else(|| {
+                ProxyError::CertPinMismatch(
+                    "upstream did not present a leaf certificate".to_string(),
+                )
+            })?;
+        let actual_pin = spki_sha256(leaf.as_ref())?;
+        if !actual_pin.eq_ignore_ascii_case(expected_pin) {
+            return Err(ProxyError::CertPinMismatch(format!(
+                "expected {expected_pin}, got {actual_pin}"
+            )));
+        }
+    }
+
+    Ok(UpstreamConnection { stream: tls, group })
+}
+
+fn spki_sha256(certificate_der: &[u8]) -> Result<String, ProxyError> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(certificate_der)
+        .map_err(|error| ProxyError::TlsHandshake(format!("leaf certificate parse: {error}")))?;
+    Ok(hex::encode(Sha256::digest(
+        certificate.tbs_certificate.subject_pki.raw,
+    )))
+}
+
+pub fn strict_kx_group_names() -> Vec<&'static str> {
+    vec![PQC_GROUP]
+}
+
+pub fn legacy_kx_group_names() -> Vec<&'static str> {
+    vec![PQC_GROUP, "X25519", "secp256r1", "secp384r1"]
+}
