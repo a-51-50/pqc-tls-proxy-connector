@@ -1,9 +1,9 @@
 name: CI
 
+# Private-repo Actions minutes are not enabled on this account yet.
+# Enable billing/spending, then restore push/pull_request triggers.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
