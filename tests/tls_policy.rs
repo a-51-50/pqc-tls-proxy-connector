@@ -1,0 +1,457 @@
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use pqc_tls_proxy::config::ProxyConfig;
+use pqc_tls_proxy::{build_state, router};
+use rcgen::SanType;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::ServerConfig;
+use sha2::{Digest, Sha256};
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use url::Url;
+use zeroize::Zeroizing;
+
+struct Upstream {
+    addr: SocketAddr,
+    ca_pem: String,
+    spki_sha256: String,
+    _handle: JoinHandle<()>,
+}
+
+fn make_cert() -> (
+    CertificateDer<'static>,
+    PrivatePkcs8KeyDer<'static>,
+    String,
+    String,
+) {
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let key_pair = rcgen::KeyPair::generate().expect("key pair");
+    let cert = params.self_signed(&key_pair).expect("self-signed cert");
+    let ca_pem = cert.pem();
+    let cert_der = cert.der().clone();
+    let (_, parsed) =
+        x509_parser::parse_x509_certificate(cert_der.as_ref()).expect("parse test cert");
+    let spki_sha256 = hex::encode(Sha256::digest(parsed.tbs_certificate.subject_pki.raw));
+    let key_der = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+    (cert_der, key_der, ca_pem, spki_sha256)
+}
+
+fn server_config(
+    cert: CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+    hybrid_only: bool,
+) -> Arc<ServerConfig> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = if hybrid_only {
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
+    } else {
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519]
+    };
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .expect("server cert");
+    Arc::new(config)
+}
+
+async fn start_upstream(hybrid_only: bool, require_auth: bool) -> Upstream {
+    let (cert, key, ca_pem, spki_sha256) = make_cert();
+    let acceptor = TlsAcceptor::from(server_config(cert, key, hybrid_only));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = service_fn(move |request: hyper::Request<Incoming>| async move {
+                    if require_auth {
+                        let auth = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer test-token" {
+                            return Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(401)
+                                    .body(Full::new(Bytes::from("bad auth")))
+                                    .expect("401"),
+                            );
+                        }
+                    }
+                    let method = request.method().to_string();
+                    let path = request.uri().path().to_string();
+                    let body = request
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|collected| collected.to_bytes())
+                        .unwrap_or_default();
+                    if path.contains("/conflict") {
+                        return Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"code":"PUBLISH_INTENT_STALE"}"#)))
+                                .expect("409"),
+                        );
+                    }
+                    let response = format!("upstream:{}:{}:{}", method, path, body.len());
+                    Ok::<_, Infallible>(
+                        hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from(response)))
+                            .expect("200"),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    Upstream {
+        addr,
+        ca_pem,
+        spki_sha256,
+        _handle: handle,
+    }
+}
+
+async fn start_proxy(
+    upstream: &Upstream,
+    allow_legacy_tls: bool,
+    bearer_token: Option<&str>,
+    client_token: Option<&str>,
+    max_body_bytes: usize,
+    spki_pin: Option<&str>,
+) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ca_file = dir.path().join("ca.pem");
+    std::fs::write(&ca_file, &upstream.ca_pem).expect("write CA");
+    let config = ProxyConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
+            .expect("upstream URL"),
+        allow_legacy_tls,
+        ca_file: Some(ca_file),
+        upstream_spki_sha256: spki_pin.map(|pin| pin.to_string()),
+        bearer_token: bearer_token.map(|token| Zeroizing::new(token.to_string())),
+        client_token: client_token.map(|token| Zeroizing::new(token.to_string())),
+        max_body_bytes,
+        timeout: Duration::from_secs(5),
+    };
+    let state = build_state(config).await.expect("state");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let app = router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for _ in 0..50 {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (addr, dir, handle)
+}
+
+async fn raw_request(addr: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect proxy");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("response timeout")
+        .expect("read response");
+    String::from_utf8_lossy(&response).to_string()
+}
+
+fn header(response: &str, name: &str) -> Option<String> {
+    response.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn strict_mode_forwards_over_hybrid_and_injects_auth() {
+    let upstream = start_upstream(true, true).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer attacker\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains("upstream:GET:/api/status:0"),
+        "{response}"
+    );
+    assert_eq!(
+        header(&response, "x-pqc-transport").as_deref(),
+        Some("X25519MLKEM768")
+    );
+    assert!(header(&response, "x-pqc-auth").is_some());
+}
+
+#[tokio::test]
+async fn post_body_is_forwarded_to_dkg_lifecycle_route() {
+    let upstream = start_upstream(true, true).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let body = r#"{"contextGraphId":"cg:evidence","name":"pack-001"}"#;
+    let request = format!(
+        "POST /api/knowledge-assets HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let response = raw_request(proxy, &request).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains(&format!(
+            "upstream:POST:/api/knowledge-assets:{}",
+            body.len()
+        )),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_409_status_and_body_are_preserved() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/conflict HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("PUBLISH_INTENT_STALE"), "{response}");
+}
+
+#[tokio::test]
+async fn strict_mode_rejects_classical_only_upstream() {
+    let upstream = start_upstream(false, false).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.contains("PQC_HANDSHAKE_REQUIRED"), "{response}");
+}
+
+#[tokio::test]
+async fn legacy_mode_allows_classical_upstream_and_warns() {
+    let upstream = start_upstream(false, false).await;
+    let (proxy, _dir, _handle) =
+        start_proxy(&upstream, true, Some("test-token"), None, 1024 * 1024, None).await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        header(&response, "x-pqc-transport").as_deref(),
+        Some("X25519")
+    );
+    assert_eq!(
+        header(&response, "x-pqc-transport-warning").as_deref(),
+        Some("LEGACY_ECC_ONLY")
+    );
+}
+
+#[tokio::test]
+async fn health_reports_strict_mode_and_group() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"mode\":\"strict_pqc\""), "{response}");
+    assert!(response.contains("X25519MLKEM768"), "{response}");
+}
+
+#[tokio::test]
+async fn matching_spki_pin_is_accepted() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        Some(&upstream.spki_sha256),
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}
+
+#[tokio::test]
+async fn wrong_spki_pin_is_rejected() {
+    let upstream = start_upstream(true, false).await;
+    let wrong = "00".repeat(32);
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        Some(wrong.as_str()),
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(
+        response.contains("UPSTREAM_CERT_PIN_MISMATCH"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn client_token_is_enforced() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        Some("local-client-token"),
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let denied = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+    let allowed = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nX-PQC-Proxy-Token: local-client-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+}
+
+#[tokio::test]
+async fn non_api_paths_are_rejected() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /admin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+}
+
+#[tokio::test]
+async fn oversized_request_body_is_rejected() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) =
+        start_proxy(&upstream, false, Some("test-token"), None, 1024, None).await;
+    let payload = "x".repeat(4096);
+    let request = format!(
+        "POST /api/knowledge-assets HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let response = raw_request(proxy, &request).await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+}
