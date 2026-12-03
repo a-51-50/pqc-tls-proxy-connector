@@ -65,6 +65,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "kxGroups": kx_groups,
         "allowLegacyTls": state.config.allow_legacy_tls,
         "upstreamSpkiPinned": state.config.upstream_spki_sha256.is_some(),
+        "requirePqcCert": state.config.require_pqc_cert,
         "upstreamAuth": state.config.bearer_token.is_some(),
         "clientAuth": state.config.client_token.is_some(),
         "maxBodyBytes": state.config.max_body_bytes,

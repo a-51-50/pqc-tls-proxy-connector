@@ -181,7 +181,51 @@ pub async fn connect_upstream(
         }
     }
 
+    if config.require_pqc_cert {
+        let leaf = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certificates| certificates.first())
+            .ok_or_else(|| {
+                ProxyError::PqcCertRequired(
+                    "upstream did not present a leaf certificate".to_string(),
+                )
+            })?;
+        let (signature_algorithm, public_key_algorithm) = certificate_algorithms(leaf.as_ref())?;
+        if !is_ml_dsa_oid(&signature_algorithm) || !is_ml_dsa_oid(&public_key_algorithm) {
+            return Err(ProxyError::PqcCertRequired(format!(
+                "signature={signature_algorithm}, publicKey={public_key_algorithm}"
+            )));
+        }
+    }
+
     Ok(UpstreamConnection { stream: tls, group })
+}
+
+fn certificate_algorithms(certificate_der: &[u8]) -> Result<(String, String), ProxyError> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(certificate_der)
+        .map_err(|error| ProxyError::TlsHandshake(format!("leaf certificate parse: {error}")))?;
+    Ok((
+        certificate
+            .tbs_certificate
+            .signature
+            .algorithm
+            .to_id_string(),
+        certificate
+            .tbs_certificate
+            .subject_pki
+            .algorithm
+            .algorithm
+            .to_id_string(),
+    ))
+}
+
+pub fn is_ml_dsa_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "2.16.840.1.101.3.4.3.17" | "2.16.840.1.101.3.4.3.18" | "2.16.840.1.101.3.4.3.19"
+    )
 }
 
 fn spki_sha256(certificate_der: &[u8]) -> Result<String, ProxyError> {
@@ -198,4 +242,18 @@ pub fn strict_kx_group_names() -> Vec<&'static str> {
 
 pub fn legacy_kx_group_names() -> Vec<&'static str> {
     vec![PQC_GROUP, "X25519", "secp256r1", "secp384r1"]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ml_dsa_oid;
+
+    #[test]
+    fn recognizes_ml_dsa_oids() {
+        assert!(is_ml_dsa_oid("2.16.840.1.101.3.4.3.17"));
+        assert!(is_ml_dsa_oid("2.16.840.1.101.3.4.3.18"));
+        assert!(is_ml_dsa_oid("2.16.840.1.101.3.4.3.19"));
+        assert!(!is_ml_dsa_oid("1.2.840.10045.4.3.2"));
+        assert!(!is_ml_dsa_oid("1.3.101.112"));
+    }
 }
