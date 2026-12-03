@@ -151,6 +151,28 @@ async fn start_proxy(
     max_body_bytes: usize,
     spki_pin: Option<&str>,
 ) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    start_proxy_with_policy(
+        upstream,
+        allow_legacy_tls,
+        bearer_token,
+        client_token,
+        max_body_bytes,
+        spki_pin,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_proxy_with_policy(
+    upstream: &Upstream,
+    allow_legacy_tls: bool,
+    bearer_token: Option<&str>,
+    client_token: Option<&str>,
+    max_body_bytes: usize,
+    spki_pin: Option<&str>,
+    require_pqc_cert: bool,
+) -> (SocketAddr, TempDir, JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let ca_file = dir.path().join("ca.pem");
     std::fs::write(&ca_file, &upstream.ca_pem).expect("write CA");
@@ -161,6 +183,7 @@ async fn start_proxy(
         allow_legacy_tls,
         ca_file: Some(ca_file),
         upstream_spki_sha256: spki_pin.map(|pin| pin.to_string()),
+        require_pqc_cert,
         bearer_token: bearer_token.map(|token| Zeroizing::new(token.to_string())),
         client_token: client_token.map(|token| Zeroizing::new(token.to_string())),
         max_body_bytes,
@@ -393,6 +416,28 @@ async fn wrong_spki_pin_is_rejected() {
         response.contains("UPSTREAM_CERT_PIN_MISMATCH"),
         "{response}"
     );
+}
+
+#[tokio::test]
+async fn require_pqc_cert_rejects_classical_certificate() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy_with_policy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+        true,
+    )
+    .await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.contains("PQC_CERTIFICATE_REQUIRED"), "{response}");
 }
 
 #[tokio::test]
