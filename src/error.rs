@@ -24,6 +24,9 @@ pub enum ProxyError {
     #[error("upstream certificate pin mismatch: {0}")]
     CertPinMismatch(String),
 
+    #[error("upstream certificate is not ML-DSA signed: {0}")]
+    PqcCertRequired(String),
+
     #[error("upstream request timed out")]
     Timeout,
 
@@ -73,6 +76,13 @@ impl IntoResponse for ProxyError {
                 StatusCode::BAD_GATEWAY,
                 "UPSTREAM_CERT_PIN_MISMATCH",
                 message,
+            ),
+            Self::PqcCertRequired(algorithm) => (
+                StatusCode::BAD_GATEWAY,
+                "PQC_CERTIFICATE_REQUIRED",
+                format!(
+                    "upstream leaf certificate signature algorithm is {algorithm}, expected ML-DSA-44/65/87"
+                ),
             ),
             Self::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
