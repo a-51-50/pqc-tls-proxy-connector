@@ -184,6 +184,69 @@ async fn start_upstream_with_cert(
     }
 }
 
+async fn start_plain_upstream() -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind plain upstream");
+    let addr = listener.local_addr().expect("plain upstream addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(|_request: hyper::Request<Incoming>| async {
+                    Ok::<_, Infallible>(
+                        hyper::Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from("plain-upstream")))
+                            .expect("plain response"),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn start_proxy_plain(
+    upstream: SocketAddr,
+    bearer_token: Option<&str>,
+) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = ProxyConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        upstream: Url::parse(&format!("http://127.0.0.1:{}", upstream.port()))
+            .expect("upstream URL"),
+        allow_legacy_tls: false,
+        allow_plaintext_upstream: true,
+        ca_file: None,
+        upstream_spki_sha256: None,
+        require_pqc_cert: false,
+        bearer_token: bearer_token.map(|token| Zeroizing::new(token.to_string())),
+        client_token: None,
+        max_body_bytes: 1024 * 1024,
+        timeout: Duration::from_secs(5),
+    };
+    let state = build_state(config).await.expect("state");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let app = router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for _ in 0..50 {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (addr, dir, handle)
+}
+
 async fn start_proxy(
     upstream: &Upstream,
     allow_legacy_tls: bool,
@@ -222,6 +285,7 @@ async fn start_proxy_with_policy(
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
         allow_legacy_tls,
+        allow_plaintext_upstream: false,
         ca_file: Some(ca_file),
         upstream_spki_sha256: spki_pin.map(|pin| pin.to_string()),
         require_pqc_cert,
@@ -550,6 +614,27 @@ async fn non_api_paths_are_rejected() {
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+}
+
+#[tokio::test]
+async fn explicit_plaintext_loopback_upstream_is_dev_mode() {
+    let (upstream, _upstream_handle) = start_plain_upstream().await;
+    let (proxy, _dir, _handle) = start_proxy_plain(upstream, Some("test-token")).await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("plain-upstream"), "{response}");
+    assert_eq!(
+        header(&response, "x-pqc-transport").as_deref(),
+        Some("PLAINTEXT_DEV")
+    );
+    assert_eq!(
+        header(&response, "x-pqc-transport-warning").as_deref(),
+        Some("PLAINTEXT_DEV_UPSTREAM")
+    );
 }
 
 #[tokio::test]
