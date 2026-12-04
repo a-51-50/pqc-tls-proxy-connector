@@ -1,0 +1,48 @@
+# Security policy
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 0.1.x | yes |
+
+## Reporting a vulnerability
+
+Use the repository's **Security → Report a vulnerability** flow (GitHub private
+security advisory). Do not open a public issue for an exploitable bug.
+
+Include the affected route/flag, expected vs observed TLS or HTTP behaviour,
+and redacted configuration. Never include a live bearer token, client token or
+private key.
+
+## Security properties
+
+- Strict mode offers only TLS 1.3 with `X25519MLKEM768`; it cannot fall back to
+  a classical key-exchange group.
+- Session resumption and 0-RTT are disabled in the rustls configuration.
+- `--require-pqc-cert` checks both the leaf certificate signature algorithm and
+  the SPKI algorithm for ML-DSA.
+- Optional SPKI pinning compares the SHA-256 of the upstream SubjectPublicKeyInfo.
+- Authentication headers from clients are stripped; the proxy injects the DKG
+  bearer token from its environment.
+- Only `/api` paths are forwarded, request/response bodies are bounded, and
+  upstream failures map to stable fail-closed error codes.
+- The loopback plaintext upstream mode is explicit, dev-only and reported as
+  `plaintext_dev` in `/health`.
+
+## Known limitations
+
+- `--allow-plaintext-upstream` must not be used across a network or with a
+  production DKG node.
+- Upstream HTTP/2, streaming/SSE backpressure, mTLS client authentication and
+  advanced rate limiting are not implemented yet.
+- Health/metrics expose operational metadata; bind the listener to loopback or
+  a trusted interface.
+- The proxy is a transport component. It does not verify PQC seal signatures or
+  DKG authorship; those checks belong to `pqc-dkg-signer`.
+- No FIPS 140-3 module validation is claimed.
+
+## Response
+
+Best effort for a research project: acknowledgement within 5 business days,
+triage within 10, and a fix or mitigation plan when the report is reproducible.
