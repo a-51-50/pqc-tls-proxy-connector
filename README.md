@@ -195,6 +195,7 @@ contract; the proxy is not a publish orchestrator.
 - Per-request timeout (default 30 s).
 - Optional global token-bucket rate limit; `429 RATE_LIMITED` before upstream.
 - Optional structured audit event per request; status/latency/byte metrics.
+- Graceful shutdown drains active connections for up to 30 seconds.
 - Client token comparison is constant-time.
 - JSON request/response bodies are buffered with a configured byte limit.
   `text/event-stream` responses are passed through as a stream instead of being

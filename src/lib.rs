@@ -18,7 +18,10 @@ pub use proxy::{router, AppState, Metrics};
 pub use upstream::UpstreamTarget;
 
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn build_state(config: ProxyConfig) -> Result<Arc<AppState>, ProxyError> {
     let target = UpstreamTarget::from_url(&config.upstream)?;
@@ -54,7 +57,39 @@ pub async fn serve(config: ProxyConfig) -> Result<(), ProxyError> {
     if state.config.allow_legacy_tls {
         warn!("legacy TLS fallback is enabled; only use this for a bounded migration window");
     }
-    axum::serve(listener, router(state))
-        .await
-        .map_err(ProxyError::Io)
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(shutdown_signal());
+    match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, server).await {
+        Ok(result) => result.map_err(ProxyError::Io),
+        Err(_) => {
+            warn!(
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "graceful shutdown timed out; closing remaining connections"
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(%error, "could not install Ctrl+C handler");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => warn!(%error, "could not install SIGTERM handler"),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("shutdown requested; draining active connections");
 }
