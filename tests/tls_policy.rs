@@ -408,6 +408,44 @@ async fn start_proxy_with_policy(
     (addr, dir, handle)
 }
 
+async fn start_proxy_with_foreign_ca(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ca_file = dir.path().join("foreign-ca.pem");
+    let (_, _, foreign_ca_pem, _) = make_cert();
+    std::fs::write(&ca_file, foreign_ca_pem).expect("write foreign CA");
+    let config = ProxyConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
+            .expect("upstream URL"),
+        allow_legacy_tls: false,
+        allow_plaintext_upstream: false,
+        ca_file: Some(ca_file),
+        upstream_spki_sha256: None,
+        require_pqc_cert: false,
+        bearer_token: Some(Zeroizing::new("test-token".to_string())),
+        client_token: None,
+        max_body_bytes: 1024 * 1024,
+        timeout: Duration::from_secs(5),
+        rate_limit_per_minute: 0,
+        http2_upstream: false,
+        audit_log: false,
+    };
+    let state = build_state(config).await.expect("state");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let app = router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for _ in 0..50 {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (addr, dir, handle)
+}
+
 async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let ca_file = dir.path().join("ca.pem");
@@ -578,6 +616,23 @@ async fn upstream_409_status_and_body_are_preserved() {
     .await;
     assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     assert!(response.contains("PUBLISH_INTENT_STALE"), "{response}");
+}
+
+#[tokio::test]
+async fn untrusted_upstream_certificate_maps_to_cert_error() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) = start_proxy_with_foreign_ca(&upstream).await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.contains("UPSTREAM_CERT_INVALID"), "{response}");
+    assert!(
+        !response.contains("PQC_HANDSHAKE_REQUIRED"),
+        "certificate failure must not be reported as a KX failure: {response}"
+    );
 }
 
 #[tokio::test]

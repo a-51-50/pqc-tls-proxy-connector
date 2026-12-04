@@ -56,6 +56,8 @@ cargo run --release -- --upstream https://dkg.example.com:9200 `
 
 A mismatch fails with `502 UPSTREAM_CERT_PIN_MISMATCH`. Pinning is independent
 of the CA chain and is useful for a known DKG deployment or a private ML-DSA CA.
+A certificate-chain validation failure returns `502 UPSTREAM_CERT_INVALID`, so
+it is not misreported as a key-exchange problem.
 
 ## Certificate authentication
 
@@ -223,6 +225,7 @@ TLS 1.3 servers, covering:
 - path allowlisting;
 - oversized request body rejection;
 - matching and mismatching SPKI certificate pins;
+- untrusted certificate mapping to `UPSTREAM_CERT_INVALID`;
 - acceptance of a generated ML-DSA-65 certificate under `--require-pqc-cert`;
 - rejection of a classical certificate under `--require-pqc-cert`;
 - explicit loopback plaintext dev mode with a loud warning header;

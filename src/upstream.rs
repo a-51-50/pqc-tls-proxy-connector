@@ -170,6 +170,16 @@ pub async fn connect_upstream(
     .await
     .map_err(|_| ProxyError::Timeout)?
     .map_err(|error| {
+        let rustls_error = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+        if matches!(rustls_error, Some(rustls::Error::InvalidCertificate(_))) {
+            return ProxyError::CertificateInvalid(
+                rustls_error
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| error.to_string()),
+            );
+        }
         if config.allow_legacy_tls {
             ProxyError::TlsHandshake(error.to_string())
         } else {

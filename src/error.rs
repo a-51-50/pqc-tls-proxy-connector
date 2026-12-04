@@ -27,6 +27,9 @@ pub enum ProxyError {
     #[error("upstream certificate is not ML-DSA signed: {0}")]
     PqcCertRequired(String),
 
+    #[error("upstream certificate is invalid: {0}")]
+    CertificateInvalid(String),
+
     #[error("upstream request timed out")]
     Timeout,
 
@@ -86,6 +89,11 @@ impl IntoResponse for ProxyError {
                 format!(
                     "upstream leaf certificate signature algorithm is {algorithm}, expected ML-DSA-44/65/87"
                 ),
+            ),
+            Self::CertificateInvalid(message) => (
+                StatusCode::BAD_GATEWAY,
+                "UPSTREAM_CERT_INVALID",
+                message,
             ),
             Self::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
