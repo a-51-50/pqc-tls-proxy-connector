@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub struct AppState {
     pub config: Arc<ProxyConfig>,
@@ -81,11 +81,23 @@ pub struct Metrics {
     pub upstream_errors_total: AtomicU64,
     pub client_auth_failures_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
+    pub request_bytes_total: AtomicU64,
+    pub response_bytes_total: AtomicU64,
+    pub responses_2xx_total: AtomicU64,
+    pub responses_3xx_total: AtomicU64,
+    pub responses_4xx_total: AtomicU64,
+    pub responses_5xx_total: AtomicU64,
+    pub duration_ms_total: AtomicU64,
+    pub duration_count: AtomicU64,
 }
 
 impl Metrics {
     fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add(counter: &AtomicU64, value: u64) {
+        counter.fetch_add(value, Ordering::Relaxed);
     }
 }
 
@@ -154,7 +166,25 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
          dkg_pqc_proxy_client_auth_failures_total {}\n\
          # HELP dkg_pqc_proxy_rate_limited_total Requests rejected by the rate limiter.\n\
          # TYPE dkg_pqc_proxy_rate_limited_total counter\n\
-         dkg_pqc_proxy_rate_limited_total {}\n",
+         dkg_pqc_proxy_rate_limited_total {}\n\
+         # HELP dkg_pqc_proxy_request_bytes_total Proxied request body bytes.\n\
+         # TYPE dkg_pqc_proxy_request_bytes_total counter\n\
+         dkg_pqc_proxy_request_bytes_total {}\n\
+         # HELP dkg_pqc_proxy_response_bytes_total Proxied response body bytes.\n\
+         # TYPE dkg_pqc_proxy_response_bytes_total counter\n\
+         dkg_pqc_proxy_response_bytes_total {}\n\
+         # HELP dkg_pqc_proxy_responses_total Proxied responses by status class.\n\
+         # TYPE dkg_pqc_proxy_responses_total counter\n\
+         dkg_pqc_proxy_responses_2xx_total {}\n\
+         dkg_pqc_proxy_responses_3xx_total {}\n\
+         dkg_pqc_proxy_responses_4xx_total {}\n\
+         dkg_pqc_proxy_responses_5xx_total {}\n\
+         # HELP dkg_pqc_proxy_duration_ms_total Cumulative proxied request duration.\n\
+         # TYPE dkg_pqc_proxy_duration_ms_total counter\n\
+         dkg_pqc_proxy_duration_ms_total {}\n\
+         # HELP dkg_pqc_proxy_duration_count Proxied request duration samples.\n\
+         # TYPE dkg_pqc_proxy_duration_count counter\n\
+         dkg_pqc_proxy_duration_count {}\n",
         metrics.requests_total.load(Ordering::Relaxed),
         metrics.upstream_hybrid_total.load(Ordering::Relaxed),
         metrics.upstream_legacy_total.load(Ordering::Relaxed),
@@ -162,6 +192,14 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
         metrics.upstream_errors_total.load(Ordering::Relaxed),
         metrics.client_auth_failures_total.load(Ordering::Relaxed),
         metrics.rate_limited_total.load(Ordering::Relaxed),
+        metrics.request_bytes_total.load(Ordering::Relaxed),
+        metrics.response_bytes_total.load(Ordering::Relaxed),
+        metrics.responses_2xx_total.load(Ordering::Relaxed),
+        metrics.responses_3xx_total.load(Ordering::Relaxed),
+        metrics.responses_4xx_total.load(Ordering::Relaxed),
+        metrics.responses_5xx_total.load(Ordering::Relaxed),
+        metrics.duration_ms_total.load(Ordering::Relaxed),
+        metrics.duration_count.load(Ordering::Relaxed),
     )
 }
 
@@ -170,6 +208,7 @@ async fn proxy_handler(
     request: Request,
 ) -> Result<Response, ProxyError> {
     Metrics::inc(&state.metrics.requests_total);
+    let started = Instant::now();
 
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
@@ -203,6 +242,8 @@ async fn proxy_handler(
         Ok(Err(_)) => return Err(ProxyError::PayloadTooLarge),
         Ok(Ok(collected)) => collected.to_bytes(),
     };
+    let request_bytes = body_bytes.len() as u64;
+    Metrics::add(&state.metrics.request_bytes_total, request_bytes);
 
     let uri = state.target.request_uri(
         parts
@@ -390,6 +431,34 @@ async fn proxy_handler(
         HeaderValue::from_str(&response_content_length.to_string())
             .map_err(|error| ProxyError::Upstream(format!("invalid content length: {error}")))?,
     );
+
+    Metrics::add(
+        &state.metrics.response_bytes_total,
+        response_content_length as u64,
+    );
+    match status.as_u16() / 100 {
+        2 => Metrics::inc(&state.metrics.responses_2xx_total),
+        3 => Metrics::inc(&state.metrics.responses_3xx_total),
+        4 => Metrics::inc(&state.metrics.responses_4xx_total),
+        5 => Metrics::inc(&state.metrics.responses_5xx_total),
+        _ => {}
+    }
+    let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    Metrics::add(&state.metrics.duration_ms_total, duration_ms);
+    Metrics::inc(&state.metrics.duration_count);
+    if state.config.audit_log {
+        info!(
+            method = %parts.method,
+            path = %path,
+            status = status.as_u16(),
+            duration_ms,
+            group = %group,
+            http2,
+            request_bytes,
+            response_bytes = response_content_length,
+            "proxy audit"
+        );
+    }
 
     if status == StatusCode::BAD_GATEWAY {
         warn!("upstream returned 502");

@@ -79,6 +79,10 @@ pub struct Cli {
     #[arg(long)]
     pub http2_upstream: bool,
 
+    /// Emit one structured info-level audit event per proxied request.
+    #[arg(long)]
+    pub audit_log: bool,
+
     /// Print the resolved, redacted configuration and exit.
     #[arg(long)]
     pub print_config: bool,
@@ -99,6 +103,7 @@ pub struct ProxyConfig {
     pub timeout: Duration,
     pub rate_limit_per_minute: u32,
     pub http2_upstream: bool,
+    pub audit_log: bool,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -123,6 +128,7 @@ impl fmt::Debug for ProxyConfig {
             .field("timeout", &self.timeout)
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
             .field("http2_upstream", &self.http2_upstream)
+            .field("audit_log", &self.audit_log)
             .finish()
     }
 }
@@ -219,6 +225,7 @@ impl ProxyConfig {
             return Err(ConfigError::InvalidRateLimit(rate_limit_per_minute));
         }
         let http2_upstream = cli.http2_upstream || file.http2_upstream.unwrap_or(false);
+        let audit_log = cli.audit_log || file.audit_log.unwrap_or(false);
 
         Ok(Self {
             listen,
@@ -234,6 +241,7 @@ impl ProxyConfig {
             timeout: Duration::from_secs(timeout_secs),
             rate_limit_per_minute,
             http2_upstream,
+            audit_log,
         })
     }
 
@@ -252,6 +260,7 @@ impl ProxyConfig {
             "timeoutSecs": self.timeout.as_secs(),
             "rateLimitPerMinute": self.rate_limit_per_minute,
             "http2Upstream": self.http2_upstream,
+            "auditLog": self.audit_log,
         })
     }
 }
@@ -270,6 +279,7 @@ struct FileConfig {
     timeout_secs: Option<u64>,
     rate_limit_per_minute: Option<u32>,
     http2_upstream: Option<bool>,
+    audit_log: Option<bool>,
     no_upstream_auth: Option<bool>,
 }
 

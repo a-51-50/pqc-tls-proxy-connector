@@ -315,6 +315,7 @@ async fn start_proxy_plain_with_rate(
         timeout: Duration::from_secs(5),
         rate_limit_per_minute,
         http2_upstream: false,
+        audit_log: false,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -380,6 +381,7 @@ async fn start_proxy_with_policy(
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
         http2_upstream: false,
+        audit_log: false,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -416,6 +418,7 @@ async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHan
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
         http2_upstream: true,
+        audit_log: false,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -817,6 +820,14 @@ async fn global_rate_limit_returns_429_and_counts_rejections() {
     .await;
     assert!(
         metrics.contains("dkg_pqc_proxy_rate_limited_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("dkg_pqc_proxy_responses_2xx_total 2"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("dkg_pqc_proxy_duration_count 2"),
         "{metrics}"
     );
 }
