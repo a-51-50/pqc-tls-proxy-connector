@@ -14,4 +14,6 @@ timeout_secs = 30
 rate_limit_per_minute = 0
 # Offer h2 via ALPN and use it when the upstream selects HTTP/2.
 http2_upstream = false
+# One structured info-level audit event per proxied request.
+audit_log = false
 no_upstream_auth = false

@@ -129,6 +129,10 @@ upstream selects it; otherwise it stays on HTTP/1.1. Responses report the
 selected protocol in `X-PQC-HTTP: h2|http/1.1`, and `/health` reports
 `http2Upstream`.
 
+`--audit-log` emits one structured `info` event per proxied request with method,
+path, status, duration, negotiated group, HTTP version, and request/response
+byte counts. It does not log query strings or tokens.
+
 A TOML config can provide non-secret defaults:
 
 ```toml
@@ -153,8 +157,10 @@ GET /metrics
 ```
 
 `/health` reports mode, upstream, TLS 1.3-only, KX groups, auth presence,
-body/timeout/rate limits. `/metrics` exposes Prometheus-style counters,
-including rate-limit rejections. Neither endpoint is proxied upstream.
+body/timeout/rate limits. `/metrics` exposes Prometheus-style counters for
+requests, upstream groups, handshakes, auth/rate-limit failures, request and
+response bytes, status classes and cumulative request duration. Neither
+endpoint is proxied upstream.
 
 ## DKG V10 integration
 
@@ -188,6 +194,7 @@ contract; the proxy is not a publish orchestrator.
 - Request body limit and upstream response body limit (default 10 MiB).
 - Per-request timeout (default 30 s).
 - Optional global token-bucket rate limit; `429 RATE_LIMITED` before upstream.
+- Optional structured audit event per request; status/latency/byte metrics.
 - Client token comparison is constant-time.
 - Full request/response bodies are buffered. Streaming/SSE is out of scope for
   this version; add a streaming path only with explicit backpressure tests.
