@@ -35,6 +35,10 @@ pub struct Cli {
     #[arg(long)]
     pub allow_legacy_tls: bool,
 
+    /// Allow a loopback HTTP upstream for local DKG dev nodes. Off by default.
+    #[arg(long)]
+    pub allow_plaintext_upstream: bool,
+
     /// Additional PEM CA bundle for a private DKG deployment.
     #[arg(long)]
     pub ca_file: Option<PathBuf>,
@@ -77,6 +81,7 @@ pub struct ProxyConfig {
     pub listen: SocketAddr,
     pub upstream: Url,
     pub allow_legacy_tls: bool,
+    pub allow_plaintext_upstream: bool,
     pub ca_file: Option<PathBuf>,
     pub upstream_spki_sha256: Option<String>,
     pub require_pqc_cert: bool,
@@ -92,6 +97,7 @@ impl fmt::Debug for ProxyConfig {
             .field("listen", &self.listen)
             .field("upstream", &self.upstream.as_str())
             .field("allow_legacy_tls", &self.allow_legacy_tls)
+            .field("allow_plaintext_upstream", &self.allow_plaintext_upstream)
             .field("ca_file", &self.ca_file)
             .field("upstream_spki_sha256", &self.upstream_spki_sha256)
             .field("require_pqc_cert", &self.require_pqc_cert)
@@ -127,14 +133,26 @@ impl ProxyConfig {
             .parse()
             .map_err(|error| ConfigError::InvalidListen(listen_raw.clone(), error))?;
 
+        let allow_plaintext_upstream =
+            cli.allow_plaintext_upstream || file.allow_plaintext_upstream.unwrap_or(false);
         let upstream_raw = cli
             .upstream
             .or(file.upstream)
             .ok_or(ConfigError::MissingUpstream)?;
         let upstream = Url::parse(&upstream_raw)
             .map_err(|error| ConfigError::InvalidUpstream(upstream_raw.clone(), error))?;
-        if upstream.scheme() != "https" {
+        if upstream.scheme() != "https"
+            && !(upstream.scheme() == "http" && allow_plaintext_upstream)
+        {
             return Err(ConfigError::InsecureUpstream(upstream_raw));
+        }
+        if upstream.scheme() == "http"
+            && !matches!(
+                upstream.host_str(),
+                Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
+            )
+        {
+            return Err(ConfigError::PlaintextUpstreamNotLoopback);
         }
         if upstream.query().is_some() || upstream.fragment().is_some() {
             return Err(ConfigError::UpstreamHasQuery(upstream_raw));
@@ -154,6 +172,9 @@ impl ProxyConfig {
             .map(normalize_spki_pin)
             .transpose()?;
         let require_pqc_cert = cli.require_pqc_cert || file.require_pqc_cert.unwrap_or(false);
+        if upstream.scheme() == "http" && (upstream_spki_sha256.is_some() || require_pqc_cert) {
+            return Err(ConfigError::PlaintextPolicyConflict);
+        }
 
         let bearer_token = normalize_token(cli.bearer_token, "DKG_BEARER_TOKEN")?;
         let no_upstream_auth = cli.no_upstream_auth || file.no_upstream_auth.unwrap_or(false);
@@ -182,6 +203,7 @@ impl ProxyConfig {
             listen,
             upstream,
             allow_legacy_tls,
+            allow_plaintext_upstream,
             ca_file,
             upstream_spki_sha256,
             require_pqc_cert,
@@ -197,6 +219,7 @@ impl ProxyConfig {
             "listen": self.listen.to_string(),
             "upstream": self.upstream.as_str(),
             "allowLegacyTls": self.allow_legacy_tls,
+            "allowPlaintextUpstream": self.allow_plaintext_upstream,
             "caFile": self.ca_file.as_ref().map(|path| path.display().to_string()),
             "upstreamSpkiSha256": self.upstream_spki_sha256,
             "requirePqcCert": self.require_pqc_cert,
@@ -214,6 +237,7 @@ struct FileConfig {
     listen: Option<String>,
     upstream: Option<String>,
     allow_legacy_tls: Option<bool>,
+    allow_plaintext_upstream: Option<bool>,
     ca_file: Option<PathBuf>,
     upstream_spki_sha256: Option<String>,
     require_pqc_cert: Option<bool>,
@@ -266,8 +290,14 @@ pub enum ConfigError {
     MissingUpstream,
     #[error("invalid upstream URL {0}: {1}")]
     InvalidUpstream(String, url::ParseError),
-    #[error("upstream must use HTTPS, got {0}")]
+    #[error(
+        "upstream must use HTTPS (or a loopback HTTP URL with --allow-plaintext-upstream), got {0}"
+    )]
     InsecureUpstream(String),
+    #[error("plaintext upstream is only allowed for 127.0.0.1, localhost or ::1")]
+    PlaintextUpstreamNotLoopback,
+    #[error("SPKI pinning and --require-pqc-cert cannot be combined with a plaintext upstream")]
+    PlaintextPolicyConflict,
     #[error("upstream URL must not contain a query or fragment: {0}")]
     UpstreamHasQuery(String),
     #[error("CA file does not exist or is not a file: {0}")]
