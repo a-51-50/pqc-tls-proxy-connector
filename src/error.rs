@@ -39,6 +39,9 @@ pub enum ProxyError {
     #[error("unauthorized")]
     Unauthorized,
 
+    #[error("rate limit exceeded")]
+    RateLimited,
+
     #[error("bad request: {0}")]
     BadRequest(String),
 
@@ -103,6 +106,11 @@ impl IntoResponse for ProxyError {
                 StatusCode::UNAUTHORIZED,
                 "UNAUTHORIZED",
                 "missing or invalid X-PQC-Proxy-Token".to_string(),
+            ),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "global proxy request budget exhausted; retry later".to_string(),
             ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
             Self::Upstream(message) => (StatusCode::BAD_GATEWAY, "UPSTREAM_ERROR", message),

@@ -15,7 +15,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -25,6 +26,50 @@ pub struct AppState {
     pub client_config: Arc<rustls::ClientConfig>,
     pub target: UpstreamTarget,
     pub metrics: Arc<Metrics>,
+    pub rate_limiter: RateLimiter,
+}
+
+/// Process-wide token bucket. The bucket capacity is the configured per-minute
+/// budget and refills continuously at `budget / 60` tokens per second.
+pub struct RateLimiter {
+    bucket: Mutex<Bucket>,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    pub fn new(budget_per_minute: u32) -> Self {
+        Self {
+            bucket: Mutex::new(Bucket {
+                tokens: f64::from(budget_per_minute),
+                last: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn allow(&self, budget_per_minute: u32) -> bool {
+        if budget_per_minute == 0 {
+            return true;
+        }
+        let capacity = f64::from(budget_per_minute);
+        let mut bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.last = now;
+        bucket.tokens = (bucket.tokens + elapsed * capacity / 60.0).min(capacity);
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +80,7 @@ pub struct Metrics {
     pub handshake_failures_total: AtomicU64,
     pub upstream_errors_total: AtomicU64,
     pub client_auth_failures_total: AtomicU64,
+    pub rate_limited_total: AtomicU64,
 }
 
 impl Metrics {
@@ -79,6 +125,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "clientAuth": state.config.client_token.is_some(),
         "maxBodyBytes": state.config.max_body_bytes,
         "timeoutSecs": state.config.timeout.as_secs(),
+        "rateLimitPerMinute": state.config.rate_limit_per_minute,
         "note": "X25519MLKEM768 protects key exchange; certificate authentication is validated but PQC certificate authority is not asserted."
     }))
 }
@@ -103,13 +150,17 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
          dkg_pqc_proxy_upstream_errors_total {}\n\
          # HELP dkg_pqc_proxy_client_auth_failures_total Client token failures.\n\
          # TYPE dkg_pqc_proxy_client_auth_failures_total counter\n\
-         dkg_pqc_proxy_client_auth_failures_total {}\n",
+         dkg_pqc_proxy_client_auth_failures_total {}\n\
+         # HELP dkg_pqc_proxy_rate_limited_total Requests rejected by the rate limiter.\n\
+         # TYPE dkg_pqc_proxy_rate_limited_total counter\n\
+         dkg_pqc_proxy_rate_limited_total {}\n",
         metrics.requests_total.load(Ordering::Relaxed),
         metrics.upstream_hybrid_total.load(Ordering::Relaxed),
         metrics.upstream_legacy_total.load(Ordering::Relaxed),
         metrics.handshake_failures_total.load(Ordering::Relaxed),
         metrics.upstream_errors_total.load(Ordering::Relaxed),
         metrics.client_auth_failures_total.load(Ordering::Relaxed),
+        metrics.rate_limited_total.load(Ordering::Relaxed),
     )
 }
 
@@ -125,6 +176,12 @@ async fn proxy_handler(
         return Err(ProxyError::BadRequest(
             "this proxy only forwards /api/ and /.well-known/ paths".to_string(),
         ));
+    }
+
+    if !state.rate_limiter.allow(state.config.rate_limit_per_minute) {
+        Metrics::inc(&state.metrics.rate_limited_total);
+        warn!(path = %path, "proxy rate limit exceeded");
+        return Err(ProxyError::RateLimited);
     }
 
     if let Some(expected) = &state.config.client_token {

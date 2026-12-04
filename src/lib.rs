@@ -23,11 +23,13 @@ use tracing::{info, warn};
 pub async fn build_state(config: ProxyConfig) -> Result<Arc<AppState>, ProxyError> {
     let target = UpstreamTarget::from_url(&config.upstream)?;
     let client_config = upstream::build_client_config(&config)?;
+    let rate_limiter = proxy::RateLimiter::new(config.rate_limit_per_minute);
     Ok(Arc::new(AppState {
         config: Arc::new(config),
         client_config,
         target,
         metrics: Arc::new(Metrics::default()),
+        rate_limiter,
     }))
 }
 

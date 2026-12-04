@@ -71,6 +71,10 @@ pub struct Cli {
     #[arg(long)]
     pub timeout_secs: Option<u64>,
 
+    /// Global request budget per minute; 0 disables the limiter.
+    #[arg(long)]
+    pub rate_limit_per_minute: Option<u32>,
+
     /// Print the resolved, redacted configuration and exit.
     #[arg(long)]
     pub print_config: bool,
@@ -89,6 +93,7 @@ pub struct ProxyConfig {
     pub client_token: Option<Zeroizing<String>>,
     pub max_body_bytes: usize,
     pub timeout: Duration,
+    pub rate_limit_per_minute: u32,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -111,6 +116,7 @@ impl fmt::Debug for ProxyConfig {
             )
             .field("max_body_bytes", &self.max_body_bytes)
             .field("timeout", &self.timeout)
+            .field("rate_limit_per_minute", &self.rate_limit_per_minute)
             .finish()
     }
 }
@@ -199,6 +205,14 @@ impl ProxyConfig {
             return Err(ConfigError::InvalidTimeout(timeout_secs));
         }
 
+        let rate_limit_per_minute = cli
+            .rate_limit_per_minute
+            .or(file.rate_limit_per_minute)
+            .unwrap_or(0);
+        if rate_limit_per_minute > 1_000_000 {
+            return Err(ConfigError::InvalidRateLimit(rate_limit_per_minute));
+        }
+
         Ok(Self {
             listen,
             upstream,
@@ -211,6 +225,7 @@ impl ProxyConfig {
             client_token,
             max_body_bytes,
             timeout: Duration::from_secs(timeout_secs),
+            rate_limit_per_minute,
         })
     }
 
@@ -227,6 +242,7 @@ impl ProxyConfig {
             "clientAuth": self.client_token.is_some(),
             "maxBodyBytes": self.max_body_bytes,
             "timeoutSecs": self.timeout.as_secs(),
+            "rateLimitPerMinute": self.rate_limit_per_minute,
         })
     }
 }
@@ -243,6 +259,7 @@ struct FileConfig {
     require_pqc_cert: Option<bool>,
     max_body_bytes: Option<usize>,
     timeout_secs: Option<u64>,
+    rate_limit_per_minute: Option<u32>,
     no_upstream_auth: Option<bool>,
 }
 
@@ -314,4 +331,6 @@ pub enum ConfigError {
     InvalidLimit(usize),
     #[error("timeout_secs must be between 1 and 600, got {0}")]
     InvalidTimeout(u64),
+    #[error("rate_limit_per_minute must be between 0 and 1000000, got {0}")]
+    InvalidRateLimit(u32),
 }

@@ -216,6 +216,14 @@ async fn start_proxy_plain(
     upstream: SocketAddr,
     bearer_token: Option<&str>,
 ) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    start_proxy_plain_with_rate(upstream, bearer_token, 0).await
+}
+
+async fn start_proxy_plain_with_rate(
+    upstream: SocketAddr,
+    bearer_token: Option<&str>,
+    rate_limit_per_minute: u32,
+) -> (SocketAddr, TempDir, JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = ProxyConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
@@ -230,6 +238,7 @@ async fn start_proxy_plain(
         client_token: None,
         max_body_bytes: 1024 * 1024,
         timeout: Duration::from_secs(5),
+        rate_limit_per_minute,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -293,6 +302,7 @@ async fn start_proxy_with_policy(
         client_token: client_token.map(|token| Zeroizing::new(token.to_string())),
         max_body_bytes,
         timeout: Duration::from_secs(5),
+        rate_limit_per_minute: 0,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -641,6 +651,30 @@ async fn explicit_plaintext_loopback_upstream_is_dev_mode() {
     )
     .await;
     assert!(health.contains("\"mode\":\"plaintext_dev\""), "{health}");
+}
+
+#[tokio::test]
+async fn global_rate_limit_returns_429_and_counts_rejections() {
+    let (upstream, _upstream_handle) = start_plain_upstream().await;
+    let (proxy, _dir, _handle) = start_proxy_plain_with_rate(upstream, Some("test-token"), 2).await;
+    let request = "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let first = raw_request(proxy, request).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    let second = raw_request(proxy, request).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    let third = raw_request(proxy, request).await;
+    assert!(third.starts_with("HTTP/1.1 429"), "{third}");
+    assert!(third.contains("RATE_LIMITED"), "{third}");
+
+    let metrics = raw_request(
+        proxy,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics.contains("dkg_pqc_proxy_rate_limited_total 1"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]
