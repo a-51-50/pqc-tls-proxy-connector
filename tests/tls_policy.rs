@@ -832,6 +832,32 @@ async fn global_rate_limit_returns_429_and_counts_rejections() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_requests_are_served() {
+    let (upstream, _upstream_handle) = start_plain_upstream().await;
+    let (proxy, _dir, _handle) = start_proxy_plain(upstream, Some("test-token")).await;
+    let request = "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        tasks.push(tokio::spawn(
+            async move { raw_request(proxy, request).await },
+        ));
+    }
+    for task in tasks {
+        let response = task.await.expect("join request");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    let metrics = raw_request(
+        proxy,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics.contains("dkg_pqc_proxy_responses_2xx_total 32"),
+        "{metrics}"
+    );
+}
+
 #[tokio::test]
 async fn oversized_request_body_is_rejected() {
     let upstream = start_upstream(true, false).await;

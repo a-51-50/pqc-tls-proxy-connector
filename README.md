@@ -224,7 +224,8 @@ TLS 1.3 servers, covering:
 - rejection of a classical certificate under `--require-pqc-cert`;
 - explicit loopback plaintext dev mode with a loud warning header;
 - global rate limit returning `429 RATE_LIMITED` and its metric increment;
-- HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`.
+- HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;
+- 32 concurrent requests with status-class metric assertions.
 
 ## Non-goals
 
