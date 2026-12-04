@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1059,6 +1059,57 @@ async fn concurrent_requests_are_served() {
     assert!(
         metrics.contains("dkg_pqc_proxy_responses_2xx_total 32"),
         "{metrics}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long soak; run explicitly with --ignored"]
+async fn soak_proxy_requests() {
+    let seconds = std::env::var("PQC_PROXY_SOAK_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 600);
+    let workers = std::env::var("PQC_PROXY_SOAK_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 64);
+    let (upstream, _upstream_handle) = start_plain_upstream().await;
+    let (proxy, _dir, _handle) = start_proxy_plain(upstream, Some("test-token")).await;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let request =
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut tasks = Vec::new();
+    for _ in 0..workers {
+        tasks.push(tokio::spawn(async move {
+            let mut count = 0u64;
+            while Instant::now() < deadline {
+                let response = raw_request(proxy, request).await;
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                count += 1;
+                // Each raw request opens two TCP connections (client and
+                // upstream), so pace the soak to avoid exhausting the Windows
+                // ephemeral port range. This is a longevity check, not a
+                // maximum-throughput benchmark.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            count
+        }));
+    }
+    let mut total = 0u64;
+    for task in tasks {
+        total += task.await.expect("soak worker");
+    }
+    assert!(total > 0, "soak produced no requests");
+    let metrics = raw_request(
+        proxy,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics.contains(&format!("dkg_pqc_proxy_responses_2xx_total {total}")),
+        "soak count mismatch: total={total} metrics={metrics}"
     );
 }
 

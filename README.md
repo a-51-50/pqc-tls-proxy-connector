@@ -246,6 +246,11 @@ contract; the proxy is not a publish orchestrator.
 
 ```powershell
 cargo test
+
+# explicit soak (not part of the default suite)
+$env:PQC_PROXY_SOAK_SECS = "60"
+$env:PQC_PROXY_SOAK_WORKERS = "4"
+cargo test --test tls_policy soak_proxy_requests -- --ignored
 ```
 
 The integration suite generates a private CA/leaf certificate and runs real
@@ -271,7 +276,9 @@ TLS 1.3 servers, covering:
 - per-client rate limit returning `429 CLIENT_RATE_LIMITED` independently;
 - HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;
 - SSE pass-through with `X-PQC-STREAM: sse` and its metric;
-- 32 concurrent requests with status-class metric assertions.
+- 32 concurrent requests with status-class metric assertions;
+- an opt-in soak run (`PQC_PROXY_SOAK_SECS`, default 30; `PQC_PROXY_SOAK_WORKERS`,
+  default 4) with a status-metric consistency check.
 
 ## Non-goals
 
