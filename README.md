@@ -218,6 +218,7 @@ TLS 1.3 servers, covering:
 - strict hybrid upstream success and auth injection;
 - POST body forwarding to a DKG lifecycle route;
 - upstream `409` status/body preservation;
+- DKG async `202` submit and publisher job-status round-trip;
 - strict rejection of an X25519-only upstream with `PQC_HANDSHAKE_REQUIRED`;
 - legacy mode allowing X25519 with `LEGACY_ECC_ONLY`;
 - health reporting;

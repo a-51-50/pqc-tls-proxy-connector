@@ -171,6 +171,28 @@ async fn start_upstream_with_cert(
                                 .expect("409"),
                         );
                     }
+                    if path.contains("/publish-async") {
+                        return Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(202)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(
+                                    r#"{"jobId":"job-1","status":"queued"}"#,
+                                )))
+                                .expect("202"),
+                        );
+                    }
+                    if path.contains("/publisher/job") {
+                        return Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(
+                                    r#"{"job":{"status":"finalized","txHash":"0xabc"}}"#,
+                                )))
+                                .expect("job"),
+                        );
+                    }
                     let response = format!("upstream:{}:{}:{}", method, path, body.len());
                     Ok::<_, Infallible>(
                         hyper::Response::builder()
@@ -616,6 +638,36 @@ async fn upstream_409_status_and_body_are_preserved() {
     .await;
     assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     assert!(response.contains("PUBLISH_INTENT_STALE"), "{response}");
+}
+
+#[tokio::test]
+async fn dkg_async_publish_and_job_status_round_trip() {
+    let upstream = start_upstream(true, true).await;
+    let (proxy, _dir, _handle) = start_proxy(
+        &upstream,
+        false,
+        Some("test-token"),
+        None,
+        1024 * 1024,
+        None,
+    )
+    .await;
+    let submit = raw_request(
+        proxy,
+        "POST /api/knowledge-assets/test/vm/publish-async HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(submit.starts_with("HTTP/1.1 202"), "{submit}");
+    assert!(submit.contains("job-1"), "{submit}");
+
+    let job = raw_request(
+        proxy,
+        "GET /api/publisher/job?id=job-1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(job.starts_with("HTTP/1.1 200"), "{job}");
+    assert!(job.contains("finalized"), "{job}");
+    assert!(job.contains("0xabc"), "{job}");
 }
 
 #[tokio::test]
