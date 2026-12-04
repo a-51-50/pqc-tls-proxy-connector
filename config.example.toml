@@ -2,6 +2,12 @@
 # Tokens come from DKG_BEARER_TOKEN and DKG_PQC_PROXY_CLIENT_TOKEN only.
 
 listen = "127.0.0.1:8900"
+# Optional mTLS listener. When set it replaces the plaintext listener.
+# mtls_listen = "127.0.0.1:9443"
+# tls_cert = "C:\\certs\\proxy-server.pem"
+# tls_key = "C:\\certs\\proxy-server-key.pem"
+# client_ca = "C:\\certs\\client-ca.pem"
+# allow_unauthenticated_clients = false
 upstream = "https://dkg.example.com:9200"
 allow_legacy_tls = false
 allow_plaintext_upstream = false
@@ -12,6 +18,8 @@ max_body_bytes = 10485760
 timeout_secs = 30
 # 0 disables the global token bucket; 600 is a reasonable local default.
 rate_limit_per_minute = 0
+# Per mTLS fingerprint or peer IP; 0 disables it.
+rate_limit_per_client_per_minute = 0
 # Offer h2 via ALPN and use it when the upstream selects HTTP/2.
 http2_upstream = false
 # One structured info-level audit event per proxied request.

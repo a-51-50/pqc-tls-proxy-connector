@@ -25,6 +25,9 @@ private key.
 - Optional SPKI pinning compares the SHA-256 of the upstream SubjectPublicKeyInfo.
 - Authentication headers from clients are stripped; the proxy injects the DKG
   bearer token from its environment.
+- The optional mTLS listener requires a client certificate chaining to the
+  operator CA; client identity is the SHA-256 of the leaf certificate.
+- The per-client token bucket is keyed by certificate fingerprint or peer IP.
 - Only `/api` paths are forwarded, request/response bodies are bounded, and
   upstream failures map to stable fail-closed error codes.
 - The loopback plaintext upstream mode is explicit, dev-only and reported as

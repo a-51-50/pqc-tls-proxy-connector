@@ -112,6 +112,33 @@ cargo run --release -- --upstream https://dkg.example.com:9200
 # Client sends: X-PQC-Proxy-Token: local-agent-token
 ```
 
+## mTLS listener
+
+For client-certificate authentication, run an HTTPS listener instead of the
+plaintext loopback listener:
+
+```powershell
+cargo run --release -- `
+  --mtls-listen 127.0.0.1:9443 `
+  --tls-cert .\certs\proxy-server.pem `
+  --tls-key .\certs\proxy-server-key.pem `
+  --client-ca .\certs\client-ca.pem `
+  --upstream https://dkg.example.com:9200 `
+  --rate-limit-per-client-per-minute 600
+```
+
+- `--mtls-listen` replaces the plaintext listener; there is no silent fallback.
+- TLS 1.3 only; strict mode offers only `X25519MLKEM768`.
+- The client certificate must chain to `--client-ca`. Add
+  `--allow-unauthenticated-clients` only for a migration window.
+- Each connection is identified by the SHA-256 of its client certificate leaf;
+  per-client limits use `cert:<fingerprint>` and fall back to `ip:<peer>` for
+  anonymous TLS.
+- `/health` reports `mtlsListen`, `mtlsClientAuth` and the per-client budget.
+- Callers must use an HTTPS client with the private CA and client identity. The
+  signer reads `DKG_PQC_PROXY_CA` (PEM CA bundle) and
+  `DKG_PQC_PROXY_IDENTITY` (combined client cert+key PEM) for this.
+
 `--print-config` prints the resolved configuration with secrets redacted.
 
 A process-wide token bucket can bound request volume before auth and upstream
@@ -125,6 +152,11 @@ cargo run --release -- --upstream https://dkg.example.com:9200 `
 `0` disables the limiter. Exhaustion returns `429 RATE_LIMITED`, increments
 `dkg_pqc_proxy_rate_limited_total`, and does not contact the upstream. The
 bucket capacity is the per-minute budget and refills continuously.
+
+`--rate-limit-per-client-per-minute` adds an independent bucket per mTLS client
+fingerprint or peer IP. Exhaustion returns `429 CLIENT_RATE_LIMITED` and
+increments `dkg_pqc_proxy_client_rate_limited_total`; other clients are not
+affected.
 
 `--http2-upstream` offers `h2` and `http/1.1` via ALPN and uses HTTP/2 when the
 upstream selects it; otherwise it stays on HTTP/1.1. Responses report the
@@ -230,7 +262,9 @@ TLS 1.3 servers, covering:
 - acceptance of a generated ML-DSA-65 certificate under `--require-pqc-cert`;
 - rejection of a classical certificate under `--require-pqc-cert`;
 - explicit loopback plaintext dev mode with a loud warning header;
+- mTLS client certificate acceptance and anonymous-client rejection;
 - global rate limit returning `429 RATE_LIMITED` and its metric increment;
+- per-client rate limit returning `429 CLIENT_RATE_LIMITED` independently;
 - HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;
 - SSE pass-through with `X-PQC-STREAM: sse` and its metric;
 - 32 concurrent requests with status-class metric assertions.
