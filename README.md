@@ -87,6 +87,8 @@ $env:DKG_BEARER_TOKEN = "scoped-agent-token"
 cargo run --release -- --upstream https://dkg.example.com:9200
 ```
 
+On Windows, a clean build needs NASM in `PATH` for the aws-lc-rs provider.
+
 With a private CA:
 
 ```powershell
