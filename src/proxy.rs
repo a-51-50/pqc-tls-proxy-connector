@@ -65,6 +65,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "kxGroups": kx_groups,
         "allowLegacyTls": state.config.allow_legacy_tls,
         "upstreamSpkiPinned": state.config.upstream_spki_sha256.is_some(),
+        "allowPlaintextUpstream": state.config.allow_plaintext_upstream,
         "requirePqcCert": state.config.require_pqc_cert,
         "upstreamAuth": state.config.bearer_token.is_some(),
         "clientAuth": state.config.client_token.is_some(),
@@ -196,6 +197,7 @@ async fn proxy_handler(
         Ok(Ok(connection)) => connection,
     };
     let group = connection.group.clone();
+    let plaintext = connection.plaintext;
     if group == PQC_GROUP {
         Metrics::inc(&state.metrics.upstream_hybrid_total);
     } else {
@@ -252,9 +254,19 @@ async fn proxy_handler(
     );
     headers.insert(
         HeaderName::from_static("x-pqc-auth"),
-        HeaderValue::from_static("CERT_CHAIN_VALIDATED_PQC_AUTH_NOT_ASSERTED"),
+        HeaderValue::from_static(if plaintext {
+            "PLAINTEXT_DEV_UPSTREAM"
+        } else {
+            "CERT_CHAIN_VALIDATED_PQC_AUTH_NOT_ASSERTED"
+        }),
     );
-    if group != PQC_GROUP {
+    if plaintext {
+        headers.insert(
+            HeaderName::from_static("x-pqc-transport-warning"),
+            HeaderValue::from_static("PLAINTEXT_DEV_UPSTREAM"),
+        );
+        warn!("plaintext loopback upstream accepted; this is a development mode");
+    } else if group != PQC_GROUP {
         headers.insert(
             HeaderName::from_static("x-pqc-transport-warning"),
             HeaderValue::from_static("LEGACY_ECC_ONLY"),

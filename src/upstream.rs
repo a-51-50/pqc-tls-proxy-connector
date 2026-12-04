@@ -7,9 +7,9 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
@@ -25,8 +25,10 @@ pub struct UpstreamTarget {
 
 impl UpstreamTarget {
     pub fn from_url(url: &Url) -> Result<Self, ProxyError> {
-        if url.scheme() != "https" {
-            return Err(ProxyError::Config("upstream must use https://".to_string()));
+        if url.scheme() != "https" && url.scheme() != "http" {
+            return Err(ProxyError::Config(
+                "upstream must use http:// or https://".to_string(),
+            ));
         }
         let host = url
             .host_str()
@@ -40,11 +42,12 @@ impl UpstreamTarget {
         } else {
             host.clone()
         };
-        let authority = if port == 443 {
-            authority_host
-        } else {
-            format!("{authority_host}:{port}")
-        };
+        let authority =
+            if (url.scheme() == "https" && port == 443) || (url.scheme() == "http" && port == 80) {
+                authority_host
+            } else {
+                format!("{authority_host}:{port}")
+            };
         let base_path = url.path().trim_end_matches('/').to_string();
         Ok(Self {
             host,
@@ -66,9 +69,13 @@ impl UpstreamTarget {
     }
 }
 
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
 pub struct UpstreamConnection {
-    pub stream: TlsStream<TcpStream>,
+    pub stream: Box<dyn AsyncStream>,
     pub group: String,
+    pub plaintext: bool,
 }
 
 /// Builds a rustls client that offers only TLS 1.3 and, in strict mode, only
@@ -135,6 +142,19 @@ pub async fn connect_upstream(
         .map_err(ProxyError::Io)?;
     let _ = tcp.set_nodelay(true);
 
+    if config.upstream.scheme() == "http" {
+        if !config.allow_plaintext_upstream {
+            return Err(ProxyError::Config(
+                "plaintext upstream is not enabled".to_string(),
+            ));
+        }
+        return Ok(UpstreamConnection {
+            stream: Box::new(tcp),
+            group: "PLAINTEXT_DEV".to_string(),
+            plaintext: true,
+        });
+    }
+
     let server_name = ServerName::try_from(target.host.clone())
         .map_err(|error| ProxyError::Config(format!("invalid upstream server name: {error}")))?;
     let tls = timeout(
@@ -200,7 +220,11 @@ pub async fn connect_upstream(
         }
     }
 
-    Ok(UpstreamConnection { stream: tls, group })
+    Ok(UpstreamConnection {
+        stream: Box::new(tls),
+        group,
+        plaintext: false,
+    })
 }
 
 fn certificate_algorithms(certificate_der: &[u8]) -> Result<(String, String), ProxyError> {
