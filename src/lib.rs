@@ -9,11 +9,13 @@
 
 pub mod config;
 pub mod error;
+pub mod mtls;
 pub mod proxy;
 pub mod upstream;
 
 pub use config::{Cli, ProxyConfig};
 pub use error::ProxyError;
+pub use mtls::ClientIdentity;
 pub use proxy::{router, AppState, Metrics};
 pub use upstream::UpstreamTarget;
 
@@ -33,6 +35,7 @@ pub async fn build_state(config: ProxyConfig) -> Result<Arc<AppState>, ProxyErro
         target,
         metrics: Arc::new(Metrics::default()),
         rate_limiter,
+        client_rate_limiter: proxy::PerClientRateLimiter::new(),
     }))
 }
 
@@ -43,6 +46,35 @@ pub async fn serve(config: ProxyConfig) -> Result<(), ProxyError> {
     } else {
         "strict_pqc"
     };
+    if let Some(mtls_listen) = config.mtls_listen {
+        let server_config = mtls::build_server_config(&config)?;
+        let client_auth_required =
+            config.client_ca.is_some() && !config.allow_unauthenticated_clients;
+        let state = build_state(config).await?;
+        let listener = tokio::net::TcpListener::bind(mtls_listen)
+            .await
+            .map_err(ProxyError::Io)?;
+        let actual = listener.local_addr().map_err(ProxyError::Io)?;
+        info!(
+            listen = %actual,
+            upstream = %state.target.authority,
+            mode,
+            client_auth_required,
+            "pqc TLS proxy mTLS listener active; plaintext listener disabled"
+        );
+        if state.config.allow_legacy_tls {
+            warn!("legacy TLS fallback is enabled; only use this for a bounded migration window");
+        }
+        let server = mtls::serve(listener, state, server_config, client_auth_required);
+        return tokio::select! {
+            result = server => result,
+            _ = shutdown_signal() => {
+                warn!("shutdown requested; mTLS listener stopped accepting connections");
+                Ok(())
+            }
+        };
+    }
+
     let state = build_state(config).await?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -57,7 +89,11 @@ pub async fn serve(config: ProxyConfig) -> Result<(), ProxyError> {
     if state.config.allow_legacy_tls {
         warn!("legacy TLS fallback is enabled; only use this for a bounded migration window");
     }
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(shutdown_signal());
+    let server = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal());
     match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, server).await {
         Ok(result) => result.map_err(ProxyError::Io),
         Err(_) => {

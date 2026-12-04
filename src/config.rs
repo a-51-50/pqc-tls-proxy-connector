@@ -31,6 +31,26 @@ pub struct Cli {
     #[arg(long)]
     pub upstream: Option<String>,
 
+    /// Optional HTTPS/mTLS listener. When set it replaces the plaintext listener.
+    #[arg(long)]
+    pub mtls_listen: Option<String>,
+
+    /// PEM server certificate chain for the mTLS listener.
+    #[arg(long)]
+    pub tls_cert: Option<PathBuf>,
+
+    /// PEM server private key for the mTLS listener.
+    #[arg(long)]
+    pub tls_key: Option<PathBuf>,
+
+    /// PEM CA bundle used to verify client certificates.
+    #[arg(long)]
+    pub client_ca: Option<PathBuf>,
+
+    /// With --client-ca, allow clients without a certificate (still TLS).
+    #[arg(long)]
+    pub allow_unauthenticated_clients: bool,
+
     /// Allow X25519 fallback for a transition period. Off by default.
     #[arg(long)]
     pub allow_legacy_tls: bool,
@@ -75,6 +95,10 @@ pub struct Cli {
     #[arg(long)]
     pub rate_limit_per_minute: Option<u32>,
 
+    /// Per-client (mTLS fingerprint or peer IP) budget per minute.
+    #[arg(long)]
+    pub rate_limit_per_client_per_minute: Option<u32>,
+
     /// Offer HTTP/2 via ALPN and use it when the upstream selects h2.
     #[arg(long)]
     pub http2_upstream: bool,
@@ -91,6 +115,11 @@ pub struct Cli {
 #[derive(Clone)]
 pub struct ProxyConfig {
     pub listen: SocketAddr,
+    pub mtls_listen: Option<SocketAddr>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub client_ca: Option<PathBuf>,
+    pub allow_unauthenticated_clients: bool,
     pub upstream: Url,
     pub allow_legacy_tls: bool,
     pub allow_plaintext_upstream: bool,
@@ -102,6 +131,7 @@ pub struct ProxyConfig {
     pub max_body_bytes: usize,
     pub timeout: Duration,
     pub rate_limit_per_minute: u32,
+    pub rate_limit_per_client_per_minute: u32,
     pub http2_upstream: bool,
     pub audit_log: bool,
 }
@@ -110,6 +140,14 @@ impl fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProxyConfig")
             .field("listen", &self.listen)
+            .field("mtls_listen", &self.mtls_listen)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key.as_ref().map(|_| "<path>"))
+            .field("client_ca", &self.client_ca)
+            .field(
+                "allow_unauthenticated_clients",
+                &self.allow_unauthenticated_clients,
+            )
             .field("upstream", &self.upstream.as_str())
             .field("allow_legacy_tls", &self.allow_legacy_tls)
             .field("allow_plaintext_upstream", &self.allow_plaintext_upstream)
@@ -127,6 +165,10 @@ impl fmt::Debug for ProxyConfig {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("timeout", &self.timeout)
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .field(
+                "rate_limit_per_client_per_minute",
+                &self.rate_limit_per_client_per_minute,
+            )
             .field("http2_upstream", &self.http2_upstream)
             .field("audit_log", &self.audit_log)
             .finish()
@@ -150,6 +192,41 @@ impl ProxyConfig {
         let listen: SocketAddr = listen_raw
             .parse()
             .map_err(|error| ConfigError::InvalidListen(listen_raw.clone(), error))?;
+
+        let mtls_listen = cli
+            .mtls_listen
+            .or(file.mtls_listen)
+            .map(|value| {
+                value
+                    .parse::<SocketAddr>()
+                    .map_err(|error| ConfigError::InvalidMtlsListen(value.clone(), error))
+            })
+            .transpose()?;
+        let tls_cert = cli.tls_cert.or(file.tls_cert);
+        let tls_key = cli.tls_key.or(file.tls_key);
+        if tls_cert.is_some() != tls_key.is_some() {
+            return Err(ConfigError::TlsMaterialIncomplete);
+        }
+        if mtls_listen.is_none() && (tls_cert.is_some() || tls_key.is_some()) {
+            return Err(ConfigError::TlsMaterialWithoutListener);
+        }
+        for path in [&tls_cert, &tls_key, &cli.client_ca, &file.client_ca]
+            .into_iter()
+            .flatten()
+        {
+            if !path.is_file() {
+                return Err(ConfigError::MissingTlsMaterial(path.clone()));
+            }
+        }
+        let client_ca = cli.client_ca.or(file.client_ca);
+        if client_ca.is_some() && mtls_listen.is_none() {
+            return Err(ConfigError::ClientCaWithoutListener);
+        }
+        let allow_unauthenticated_clients = cli.allow_unauthenticated_clients
+            || file.allow_unauthenticated_clients.unwrap_or(false);
+        if allow_unauthenticated_clients && client_ca.is_none() {
+            return Err(ConfigError::UnauthenticatedWithoutClientCa);
+        }
 
         let allow_plaintext_upstream =
             cli.allow_plaintext_upstream || file.allow_plaintext_upstream.unwrap_or(false);
@@ -224,11 +301,25 @@ impl ProxyConfig {
         if rate_limit_per_minute > 1_000_000 {
             return Err(ConfigError::InvalidRateLimit(rate_limit_per_minute));
         }
+        let rate_limit_per_client_per_minute = cli
+            .rate_limit_per_client_per_minute
+            .or(file.rate_limit_per_client_per_minute)
+            .unwrap_or(0);
+        if rate_limit_per_client_per_minute > 1_000_000 {
+            return Err(ConfigError::InvalidRateLimit(
+                rate_limit_per_client_per_minute,
+            ));
+        }
         let http2_upstream = cli.http2_upstream || file.http2_upstream.unwrap_or(false);
         let audit_log = cli.audit_log || file.audit_log.unwrap_or(false);
 
         Ok(Self {
             listen,
+            mtls_listen,
+            tls_cert,
+            tls_key,
+            client_ca,
+            allow_unauthenticated_clients,
             upstream,
             allow_legacy_tls,
             allow_plaintext_upstream,
@@ -240,6 +331,7 @@ impl ProxyConfig {
             max_body_bytes,
             timeout: Duration::from_secs(timeout_secs),
             rate_limit_per_minute,
+            rate_limit_per_client_per_minute,
             http2_upstream,
             audit_log,
         })
@@ -248,6 +340,10 @@ impl ProxyConfig {
     pub fn redacted_summary(&self) -> serde_json::Value {
         serde_json::json!({
             "listen": self.listen.to_string(),
+            "mtlsListen": self.mtls_listen.map(|value| value.to_string()),
+            "tlsCert": self.tls_cert.as_ref().map(|path| path.display().to_string()),
+            "clientCa": self.client_ca.as_ref().map(|path| path.display().to_string()),
+            "allowUnauthenticatedClients": self.allow_unauthenticated_clients,
             "upstream": self.upstream.as_str(),
             "allowLegacyTls": self.allow_legacy_tls,
             "allowPlaintextUpstream": self.allow_plaintext_upstream,
@@ -259,6 +355,7 @@ impl ProxyConfig {
             "maxBodyBytes": self.max_body_bytes,
             "timeoutSecs": self.timeout.as_secs(),
             "rateLimitPerMinute": self.rate_limit_per_minute,
+            "rateLimitPerClientPerMinute": self.rate_limit_per_client_per_minute,
             "http2Upstream": self.http2_upstream,
             "auditLog": self.audit_log,
         })
@@ -269,6 +366,11 @@ impl ProxyConfig {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listen: Option<String>,
+    mtls_listen: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    client_ca: Option<PathBuf>,
+    allow_unauthenticated_clients: Option<bool>,
     upstream: Option<String>,
     allow_legacy_tls: Option<bool>,
     allow_plaintext_upstream: Option<bool>,
@@ -278,6 +380,7 @@ struct FileConfig {
     max_body_bytes: Option<usize>,
     timeout_secs: Option<u64>,
     rate_limit_per_minute: Option<u32>,
+    rate_limit_per_client_per_minute: Option<u32>,
     http2_upstream: Option<bool>,
     audit_log: Option<bool>,
     no_upstream_auth: Option<bool>,
@@ -323,6 +426,18 @@ pub enum ConfigError {
     Toml(#[from] toml::de::Error),
     #[error("invalid listen address {0}: {1}")]
     InvalidListen(String, std::net::AddrParseError),
+    #[error("invalid mtls listen address {0}: {1}")]
+    InvalidMtlsListen(String, std::net::AddrParseError),
+    #[error("--mtls-listen requires both --tls-cert and --tls-key")]
+    TlsMaterialIncomplete,
+    #[error("TLS material is only valid with --mtls-listen")]
+    TlsMaterialWithoutListener,
+    #[error("TLS material file does not exist: {0}")]
+    MissingTlsMaterial(PathBuf),
+    #[error("--client-ca requires --mtls-listen")]
+    ClientCaWithoutListener,
+    #[error("--allow-unauthenticated-clients requires --client-ca")]
+    UnauthenticatedWithoutClientCa,
     #[error("an upstream HTTPS URL is required")]
     MissingUpstream,
     #[error("invalid upstream URL {0}: {1}")]

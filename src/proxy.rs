@@ -4,7 +4,8 @@ use crate::upstream::{
     connect_upstream, legacy_kx_group_names, strict_kx_group_names, UpstreamTarget, PQC_GROUP,
 };
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Extension, Request, State};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -13,7 +14,8 @@ use http::{HeaderMap, HeaderValue, StatusCode, Version};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,6 +29,7 @@ pub struct AppState {
     pub target: UpstreamTarget,
     pub metrics: Arc<Metrics>,
     pub rate_limiter: RateLimiter,
+    pub client_rate_limiter: PerClientRateLimiter,
 }
 
 /// Process-wide token bucket. The bucket capacity is the configured per-minute
@@ -72,6 +75,69 @@ impl RateLimiter {
     }
 }
 
+/// Per-client token buckets keyed by mTLS fingerprint or peer IP.
+pub struct PerClientRateLimiter {
+    buckets: Mutex<HashMap<String, Bucket>>,
+    last_prune: Mutex<Instant>,
+}
+
+impl Default for PerClientRateLimiter {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            last_prune: Mutex::new(Instant::now()),
+        }
+    }
+}
+
+impl PerClientRateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn allow(&self, key: &str, budget_per_minute: u32) -> bool {
+        if budget_per_minute == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        {
+            let mut last_prune = self
+                .last_prune
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if now.duration_since(*last_prune).as_secs() >= 60 {
+                let mut buckets = self
+                    .buckets
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                buckets.retain(|_, bucket| now.duration_since(bucket.last).as_secs() < 600);
+                if buckets.len() > 4096 {
+                    buckets.clear();
+                }
+                *last_prune = now;
+            }
+        }
+        let capacity = f64::from(budget_per_minute);
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
+            tokens: capacity,
+            last: now,
+        });
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.last = now;
+        bucket.tokens = (bucket.tokens + elapsed * capacity / 60.0).min(capacity);
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub requests_total: AtomicU64,
@@ -81,6 +147,7 @@ pub struct Metrics {
     pub upstream_errors_total: AtomicU64,
     pub client_auth_failures_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
+    pub client_rate_limited_total: AtomicU64,
     pub request_bytes_total: AtomicU64,
     pub response_bytes_total: AtomicU64,
     pub responses_2xx_total: AtomicU64,
@@ -107,7 +174,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .fallback(proxy_handler)
+        .layer(middleware::from_fn(identity_layer))
         .with_state(state)
+}
+
+async fn identity_layer(mut request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<crate::mtls::ClientIdentity>()
+        .is_none()
+    {
+        let peer_ip = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connect_info| connect_info.0.ip())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        request
+            .extensions_mut()
+            .insert(crate::mtls::ClientIdentity::anonymous(peer_ip));
+    }
+    next.run(request).await
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -139,6 +225,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "maxBodyBytes": state.config.max_body_bytes,
         "timeoutSecs": state.config.timeout.as_secs(),
         "rateLimitPerMinute": state.config.rate_limit_per_minute,
+        "rateLimitPerClientPerMinute": state.config.rate_limit_per_client_per_minute,
+        "mtlsListen": state.config.mtls_listen.map(|value| value.to_string()),
+        "mtlsClientAuth": state.config.client_ca.is_some(),
+        "allowUnauthenticatedClients": state.config.allow_unauthenticated_clients,
         "http2Upstream": state.config.http2_upstream,
         "note": "X25519MLKEM768 protects key exchange; certificate authentication is validated but PQC certificate authority is not asserted."
     }))
@@ -165,9 +255,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
          # HELP dkg_pqc_proxy_client_auth_failures_total Client token failures.\n\
          # TYPE dkg_pqc_proxy_client_auth_failures_total counter\n\
          dkg_pqc_proxy_client_auth_failures_total {}\n\
-         # HELP dkg_pqc_proxy_rate_limited_total Requests rejected by the rate limiter.\n\
+         # HELP dkg_pqc_proxy_rate_limited_total Requests rejected by the global rate limiter.\n\
          # TYPE dkg_pqc_proxy_rate_limited_total counter\n\
          dkg_pqc_proxy_rate_limited_total {}\n\
+         # HELP dkg_pqc_proxy_client_rate_limited_total Requests rejected by the per-client limiter.\n\
+         # TYPE dkg_pqc_proxy_client_rate_limited_total counter\n\
+         dkg_pqc_proxy_client_rate_limited_total {}\n\
          # HELP dkg_pqc_proxy_request_bytes_total Proxied request body bytes.\n\
          # TYPE dkg_pqc_proxy_request_bytes_total counter\n\
          dkg_pqc_proxy_request_bytes_total {}\n\
@@ -196,6 +289,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
         metrics.upstream_errors_total.load(Ordering::Relaxed),
         metrics.client_auth_failures_total.load(Ordering::Relaxed),
         metrics.rate_limited_total.load(Ordering::Relaxed),
+        metrics.client_rate_limited_total.load(Ordering::Relaxed),
         metrics.request_bytes_total.load(Ordering::Relaxed),
         metrics.response_bytes_total.load(Ordering::Relaxed),
         metrics.responses_2xx_total.load(Ordering::Relaxed),
@@ -210,6 +304,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
 
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<crate::mtls::ClientIdentity>,
     request: Request,
 ) -> Result<Response, ProxyError> {
     Metrics::inc(&state.metrics.requests_total);
@@ -227,6 +322,16 @@ async fn proxy_handler(
         Metrics::inc(&state.metrics.rate_limited_total);
         warn!(path = %path, "proxy rate limit exceeded");
         return Err(ProxyError::RateLimited);
+    }
+
+    let client_key = identity.rate_key();
+    if !state
+        .client_rate_limiter
+        .allow(&client_key, state.config.rate_limit_per_client_per_minute)
+    {
+        Metrics::inc(&state.metrics.client_rate_limited_total);
+        warn!(path = %path, client = %client_key, "per-client rate limit exceeded");
+        return Err(ProxyError::ClientRateLimited);
     }
 
     if let Some(expected) = &state.config.client_token {
@@ -598,4 +703,20 @@ fn should_forward_response_header(name: &HeaderName, connection_tokens: &HashSet
             | "x-pqc-http"
             | "x-pqc-stream"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PerClientRateLimiter;
+
+    #[test]
+    fn per_client_buckets_are_independent() {
+        let limiter = PerClientRateLimiter::new();
+        assert!(limiter.allow("cert:aa", 1));
+        assert!(!limiter.allow("cert:aa", 1));
+        assert!(limiter.allow("cert:bb", 1));
+        assert!(limiter.allow("ip:127.0.0.1", 1));
+        assert!(!limiter.allow("ip:127.0.0.1", 1));
+        assert!(limiter.allow("anything", 0));
+    }
 }

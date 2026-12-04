@@ -330,9 +330,23 @@ async fn start_proxy_plain_with_rate(
     bearer_token: Option<&str>,
     rate_limit_per_minute: u32,
 ) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    start_proxy_plain_with_rates(upstream, bearer_token, rate_limit_per_minute, 0).await
+}
+
+async fn start_proxy_plain_with_rates(
+    upstream: SocketAddr,
+    bearer_token: Option<&str>,
+    rate_limit_per_minute: u32,
+    rate_limit_per_client_per_minute: u32,
+) -> (SocketAddr, TempDir, JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = ProxyConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
+        mtls_listen: None,
+        tls_cert: None,
+        tls_key: None,
+        client_ca: None,
+        allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("http://127.0.0.1:{}", upstream.port()))
             .expect("upstream URL"),
         allow_legacy_tls: false,
@@ -345,6 +359,7 @@ async fn start_proxy_plain_with_rate(
         max_body_bytes: 1024 * 1024,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute,
+        rate_limit_per_client_per_minute,
         http2_upstream: false,
         audit_log: false,
     };
@@ -399,6 +414,11 @@ async fn start_proxy_with_policy(
     std::fs::write(&ca_file, &upstream.ca_pem).expect("write CA");
     let config = ProxyConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
+        mtls_listen: None,
+        tls_cert: None,
+        tls_key: None,
+        client_ca: None,
+        allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
         allow_legacy_tls,
@@ -411,6 +431,7 @@ async fn start_proxy_with_policy(
         max_body_bytes,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
+        rate_limit_per_client_per_minute: 0,
         http2_upstream: false,
         audit_log: false,
     };
@@ -437,6 +458,11 @@ async fn start_proxy_with_foreign_ca(upstream: &Upstream) -> (SocketAddr, TempDi
     std::fs::write(&ca_file, foreign_ca_pem).expect("write foreign CA");
     let config = ProxyConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
+        mtls_listen: None,
+        tls_cert: None,
+        tls_key: None,
+        client_ca: None,
+        allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
         allow_legacy_tls: false,
@@ -449,6 +475,7 @@ async fn start_proxy_with_foreign_ca(upstream: &Upstream) -> (SocketAddr, TempDi
         max_body_bytes: 1024 * 1024,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
+        rate_limit_per_client_per_minute: 0,
         http2_upstream: false,
         audit_log: false,
     };
@@ -474,6 +501,11 @@ async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHan
     std::fs::write(&ca_file, &upstream.ca_pem).expect("write CA");
     let config = ProxyConfig {
         listen: "127.0.0.1:0".parse().expect("listen"),
+        mtls_listen: None,
+        tls_cert: None,
+        tls_key: None,
+        client_ca: None,
+        allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
         allow_legacy_tls: false,
@@ -486,6 +518,7 @@ async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHan
         max_body_bytes: 1024 * 1024,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
+        rate_limit_per_client_per_minute: 0,
         http2_upstream: true,
         audit_log: false,
     };
@@ -914,6 +947,33 @@ async fn explicit_plaintext_loopback_upstream_is_dev_mode() {
     )
     .await;
     assert!(health.contains("\"mode\":\"plaintext_dev\""), "{health}");
+}
+
+#[tokio::test]
+async fn per_client_rate_limit_returns_client_rate_limited() {
+    let (upstream, _upstream_handle) = start_plain_upstream().await;
+    let (proxy, _dir, _handle) =
+        start_proxy_plain_with_rates(upstream, Some("test-token"), 0, 2).await;
+    let request = "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    assert!(raw_request(proxy, request)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    assert!(raw_request(proxy, request)
+        .await
+        .starts_with("HTTP/1.1 200"));
+    let third = raw_request(proxy, request).await;
+    assert!(third.starts_with("HTTP/1.1 429"), "{third}");
+    assert!(third.contains("CLIENT_RATE_LIMITED"), "{third}");
+
+    let metrics = raw_request(
+        proxy,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics.contains("dkg_pqc_proxy_client_rate_limited_total 1"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]

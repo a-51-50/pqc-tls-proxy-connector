@@ -45,6 +45,9 @@ pub enum ProxyError {
     #[error("rate limit exceeded")]
     RateLimited,
 
+    #[error("per-client rate limit exceeded")]
+    ClientRateLimited,
+
     #[error("bad request: {0}")]
     BadRequest(String),
 
@@ -119,6 +122,11 @@ impl IntoResponse for ProxyError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "RATE_LIMITED",
                 "global proxy request budget exhausted; retry later".to_string(),
+            ),
+            Self::ClientRateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "CLIENT_RATE_LIMITED",
+                "per-client request budget exhausted; retry later".to_string(),
             ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
             Self::Upstream(message) => (StatusCode::BAD_GATEWAY, "UPSTREAM_ERROR", message),
