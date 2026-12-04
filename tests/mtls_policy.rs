@@ -60,6 +60,7 @@ fn proxy_config(
     server_cert: &rcgen::Certificate,
     server_key: &KeyPair,
     ca: &Ca,
+    rate_limit_per_client_per_minute: u32,
 ) -> ProxyConfig {
     let server_cert_path = dir.join("server.pem");
     let server_key_path = dir.join("server-key.pem");
@@ -86,7 +87,7 @@ fn proxy_config(
         max_body_bytes: 1024 * 1024,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
-        rate_limit_per_client_per_minute: 0,
+        rate_limit_per_client_per_minute,
         http2_upstream: false,
         audit_log: false,
     }
@@ -111,10 +112,15 @@ fn client_config(
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
     Arc::new(config)
 }
 
-async fn request_health(addr: SocketAddr, config: Arc<ClientConfig>) -> Result<String, String> {
+async fn request_path(
+    addr: SocketAddr,
+    config: Arc<ClientConfig>,
+    path: &str,
+) -> Result<String, String> {
     let tcp = TcpStream::connect(addr)
         .await
         .map_err(|error| error.to_string())?;
@@ -123,7 +129,8 @@ async fn request_health(addr: SocketAddr, config: Arc<ClientConfig>) -> Result<S
         .connect(server_name, tcp)
         .await
         .map_err(|error| error.to_string())?;
-    tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes())
         .await
         .map_err(|error| error.to_string())?;
     let mut response = Vec::new();
@@ -139,7 +146,7 @@ async fn mtls_accepts_trusted_client_and_rejects_anonymous_client() {
     let ca = make_ca();
     let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true);
     let (client_cert, client_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false);
-    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca);
+    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca, 0);
 
     let state = build_state(config.clone()).await.expect("state");
     let server_config = mtls::build_server_config(&config).expect("mTLS config");
@@ -158,17 +165,74 @@ async fn mtls_accepts_trusted_client_and_rejects_anonymous_client() {
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der())),
         )),
     );
-    let response = request_health(addr, trusted)
+    let response = request_path(addr, trusted, "/health")
         .await
         .expect("trusted client handshake");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("\"mtlsClientAuth\":true"), "{response}");
 
     let anonymous = client_config(&ca, None);
-    let result = request_health(addr, anonymous).await;
+    let result = request_path(addr, anonymous, "/health").await;
     assert!(
         result.is_err(),
         "anonymous client must not get a response: {result:?}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn per_client_mtls_budget_is_keyed_by_certificate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ca = make_ca();
+    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true);
+    let (client_a_cert, client_a_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false);
+    let (client_b_cert, client_b_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false);
+    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca, 2);
+
+    let state = build_state(config.clone()).await.expect("state");
+    let server_config = mtls::build_server_config(&config).expect("mTLS config");
+    let listener = TcpListener::bind(config.mtls_listen.unwrap())
+        .await
+        .expect("bind mTLS");
+    let addr = listener.local_addr().expect("mTLS addr");
+    let handle = tokio::spawn(async move {
+        let _ = mtls::serve(listener, state, server_config, true).await;
+    });
+
+    let client_a = client_config(
+        &ca,
+        Some((
+            client_a_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_a_key.serialize_der())),
+        )),
+    );
+    let first = request_path(addr, client_a.clone(), "/api/status")
+        .await
+        .expect("client A first");
+    assert!(!first.starts_with("HTTP/1.1 429"), "{first}");
+    let second = request_path(addr, client_a.clone(), "/api/status")
+        .await
+        .expect("client A second");
+    assert!(!second.starts_with("HTTP/1.1 429"), "{second}");
+    let limited = request_path(addr, client_a, "/api/status")
+        .await
+        .expect("client A third handshake");
+    assert!(limited.starts_with("HTTP/1.1 429"), "{limited}");
+    assert!(limited.contains("CLIENT_RATE_LIMITED"), "{limited}");
+
+    let client_b = client_config(
+        &ca,
+        Some((
+            client_b_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_b_key.serialize_der())),
+        )),
+    );
+    let response_b = request_path(addr, client_b, "/api/status")
+        .await
+        .expect("client B first");
+    assert!(
+        !response_b.starts_with("HTTP/1.1 429"),
+        "client B must have its own bucket: {response_b}"
     );
     handle.abort();
 }

@@ -105,6 +105,9 @@ pub fn build_server_config(config: &ProxyConfig) -> Result<Arc<ServerConfig>, Pr
     .map_err(|error| ProxyError::Config(format!("mTLS server certificate: {error}")))?;
 
     server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Do not resume mTLS sessions: every connection must present and verify a
+    // client certificate so the per-client identity cannot be inherited.
+    server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     Ok(Arc::new(server))
 }
 

@@ -133,6 +133,8 @@ cargo run --release -- `
 - TLS 1.3 only; strict mode offers only `X25519MLKEM768`.
 - The client certificate must chain to `--client-ca`. Add
   `--allow-unauthenticated-clients` only for a migration window.
+- mTLS sessions are not resumable, so every connection presents and verifies a
+  client certificate.
 - Each connection is identified by the SHA-256 of its client certificate leaf;
   per-client limits use `cert:<fingerprint>` and fall back to `ip:<peer>` for
   anonymous TLS.
