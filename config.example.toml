@@ -7,6 +7,7 @@ listen = "127.0.0.1:8900"
 # tls_cert = "C:\\certs\\proxy-server.pem"
 # tls_key = "C:\\certs\\proxy-server-key.pem"
 # client_ca = "C:\\certs\\client-ca.pem"
+# client_crl = "C:\\certs\\client.crl.pem"
 # allow_unauthenticated_clients = false
 upstream = "https://dkg.example.com:9200"
 allow_legacy_tls = false

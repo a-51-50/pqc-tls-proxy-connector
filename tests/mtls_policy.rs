@@ -2,8 +2,9 @@ use pqc_tls_proxy::build_state;
 use pqc_tls_proxy::config::ProxyConfig;
 use pqc_tls_proxy::mtls;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams,
+    CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose,
+    RevocationReason, RevokedCertParams, SanType, SerialNumber,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -37,7 +38,12 @@ fn make_ca() -> Ca {
     Ca { issuer, cert, pem }
 }
 
-fn issued(ca: &Ca, usage: ExtendedKeyUsagePurpose, server: bool) -> (rcgen::Certificate, KeyPair) {
+fn issued(
+    ca: &Ca,
+    usage: ExtendedKeyUsagePurpose,
+    server: bool,
+    serial: Option<SerialNumber>,
+) -> (rcgen::Certificate, KeyPair) {
     let mut params = CertificateParams::new(if server {
         vec!["localhost".to_string()]
     } else {
@@ -50,6 +56,7 @@ fn issued(ca: &Ca, usage: ExtendedKeyUsagePurpose, server: bool) -> (rcgen::Cert
             .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
     params.extended_key_usages = vec![usage];
+    params.serial_number = serial;
     let key = KeyPair::generate().expect("leaf key");
     let cert = params.signed_by(&key, &*ca.issuer).expect("leaf cert");
     (cert, key)
@@ -61,6 +68,7 @@ fn proxy_config(
     server_key: &KeyPair,
     ca: &Ca,
     rate_limit_per_client_per_minute: u32,
+    client_crl: Option<&std::path::Path>,
 ) -> ProxyConfig {
     let server_cert_path = dir.join("server.pem");
     let server_key_path = dir.join("server-key.pem");
@@ -75,6 +83,7 @@ fn proxy_config(
         tls_cert: Some(server_cert_path),
         tls_key: Some(server_key_path),
         client_ca: Some(ca_path),
+        client_crl: client_crl.map(std::path::Path::to_path_buf),
         allow_unauthenticated_clients: false,
         upstream: Url::parse("https://127.0.0.1:1").expect("upstream"),
         allow_legacy_tls: false,
@@ -144,9 +153,9 @@ async fn request_path(
 async fn mtls_accepts_trusted_client_and_rejects_anonymous_client() {
     let dir = tempfile::tempdir().expect("temp dir");
     let ca = make_ca();
-    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true);
-    let (client_cert, client_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false);
-    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca, 0);
+    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true, None);
+    let (client_cert, client_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false, None);
+    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca, 0, None);
 
     let state = build_state(config.clone()).await.expect("state");
     let server_config = mtls::build_server_config(&config).expect("mTLS config");
@@ -181,13 +190,76 @@ async fn mtls_accepts_trusted_client_and_rejects_anonymous_client() {
 }
 
 #[tokio::test]
+async fn mtls_rejects_revoked_client_certificate() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ca = make_ca();
+    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true, None);
+    let (client_cert, client_key) = issued(
+        &ca,
+        ExtendedKeyUsagePurpose::ClientAuth,
+        false,
+        Some(SerialNumber::from(42u64)),
+    );
+    let crl = CertificateRevocationListParams {
+        this_update: date_time_ymd(2026, 1, 1),
+        next_update: date_time_ymd(2030, 1, 1),
+        crl_number: SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: vec![RevokedCertParams {
+            serial_number: SerialNumber::from(42u64),
+            revocation_time: date_time_ymd(2026, 1, 1),
+            reason_code: Some(RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        }],
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&*ca.issuer)
+    .expect("CRL");
+    let crl_path = dir.path().join("client.crl.pem");
+    std::fs::write(&crl_path, crl.pem().expect("CRL PEM")).expect("write CRL");
+    let config = proxy_config(
+        dir.path(),
+        &server_cert,
+        &server_key,
+        &ca,
+        0,
+        Some(&crl_path),
+    );
+
+    let state = build_state(config.clone()).await.expect("state");
+    let server_config = mtls::build_server_config(&config).expect("mTLS config");
+    let listener = TcpListener::bind(config.mtls_listen.unwrap())
+        .await
+        .expect("bind mTLS");
+    let addr = listener.local_addr().expect("mTLS addr");
+    let handle = tokio::spawn(async move {
+        let _ = mtls::serve(listener, state, server_config, true).await;
+    });
+    let client = client_config(
+        &ca,
+        Some((
+            client_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der())),
+        )),
+    );
+    let result = request_path(addr, client, "/health").await;
+    assert!(
+        result.is_err(),
+        "revoked client certificate must be rejected: {result:?}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn per_client_mtls_budget_is_keyed_by_certificate() {
     let dir = tempfile::tempdir().expect("temp dir");
     let ca = make_ca();
-    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true);
-    let (client_a_cert, client_a_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false);
-    let (client_b_cert, client_b_key) = issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false);
-    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca, 2);
+    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true, None);
+    let (client_a_cert, client_a_key) =
+        issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false, None);
+    let (client_b_cert, client_b_key) =
+        issued(&ca, ExtendedKeyUsagePurpose::ClientAuth, false, None);
+    let config = proxy_config(dir.path(), &server_cert, &server_key, &ca, 2, None);
 
     let state = build_state(config.clone()).await.expect("state");
     let server_config = mtls::build_server_config(&config).expect("mTLS config");

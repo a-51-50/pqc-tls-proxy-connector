@@ -125,6 +125,7 @@ cargo run --release -- `
   --tls-cert .\certs\proxy-server.pem `
   --tls-key .\certs\proxy-server-key.pem `
   --client-ca .\certs\client-ca.pem `
+  --client-crl .\certs\client.crl.pem `
   --upstream https://dkg.example.com:9200 `
   --rate-limit-per-client-per-minute 600
 ```
@@ -133,6 +134,8 @@ cargo run --release -- `
 - TLS 1.3 only; strict mode offers only `X25519MLKEM768`.
 - The client certificate must chain to `--client-ca`. Add
   `--allow-unauthenticated-clients` only for a migration window.
+- `--client-crl` rejects revoked client certificates; the PEM CRL must be
+  issued by the client CA and current at handshake time.
 - mTLS sessions are not resumable, so every connection presents and verifies a
   client certificate.
 - Each connection is identified by the SHA-256 of its client certificate leaf;
@@ -272,6 +275,7 @@ TLS 1.3 servers, covering:
 - rejection of a classical certificate under `--require-pqc-cert`;
 - explicit loopback plaintext dev mode with a loud warning header;
 - mTLS client certificate acceptance and anonymous-client rejection;
+- revoked client certificate rejection via a CA-signed CRL;
 - global rate limit returning `429 RATE_LIMITED` and its metric increment;
 - per-client rate limit returning `429 CLIENT_RATE_LIMITED` independently;
 - HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;

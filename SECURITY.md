@@ -27,6 +27,8 @@ private key.
   bearer token from its environment.
 - The optional mTLS listener requires a client certificate chaining to the
   operator CA; client identity is the SHA-256 of the leaf certificate.
+- `--client-crl` rejects revoked client certificates using a CA-signed CRL
+  bundle.
 - The per-client token bucket is keyed by certificate fingerprint or peer IP.
 - Only `/api` paths are forwarded, request/response bodies are bounded, and
   upstream failures map to stable fail-closed error codes.

@@ -47,6 +47,10 @@ pub struct Cli {
     #[arg(long)]
     pub client_ca: Option<PathBuf>,
 
+    /// PEM CRL bundle used to reject revoked client certificates.
+    #[arg(long)]
+    pub client_crl: Option<PathBuf>,
+
     /// With --client-ca, allow clients without a certificate (still TLS).
     #[arg(long)]
     pub allow_unauthenticated_clients: bool,
@@ -119,6 +123,7 @@ pub struct ProxyConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub client_ca: Option<PathBuf>,
+    pub client_crl: Option<PathBuf>,
     pub allow_unauthenticated_clients: bool,
     pub upstream: Url,
     pub allow_legacy_tls: bool,
@@ -144,6 +149,7 @@ impl fmt::Debug for ProxyConfig {
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key.as_ref().map(|_| "<path>"))
             .field("client_ca", &self.client_ca)
+            .field("client_crl", &self.client_crl)
             .field(
                 "allow_unauthenticated_clients",
                 &self.allow_unauthenticated_clients,
@@ -221,6 +227,15 @@ impl ProxyConfig {
         let client_ca = cli.client_ca.or(file.client_ca);
         if client_ca.is_some() && mtls_listen.is_none() {
             return Err(ConfigError::ClientCaWithoutListener);
+        }
+        let client_crl = cli.client_crl.or(file.client_crl);
+        if let Some(client_crl) = &client_crl {
+            if !client_crl.is_file() {
+                return Err(ConfigError::MissingTlsMaterial(client_crl.clone()));
+            }
+            if client_ca.is_none() {
+                return Err(ConfigError::ClientCrlWithoutCa);
+            }
         }
         let allow_unauthenticated_clients = cli.allow_unauthenticated_clients
             || file.allow_unauthenticated_clients.unwrap_or(false);
@@ -319,6 +334,7 @@ impl ProxyConfig {
             tls_cert,
             tls_key,
             client_ca,
+            client_crl,
             allow_unauthenticated_clients,
             upstream,
             allow_legacy_tls,
@@ -343,6 +359,7 @@ impl ProxyConfig {
             "mtlsListen": self.mtls_listen.map(|value| value.to_string()),
             "tlsCert": self.tls_cert.as_ref().map(|path| path.display().to_string()),
             "clientCa": self.client_ca.as_ref().map(|path| path.display().to_string()),
+            "clientCrl": self.client_crl.as_ref().map(|path| path.display().to_string()),
             "allowUnauthenticatedClients": self.allow_unauthenticated_clients,
             "upstream": self.upstream.as_str(),
             "allowLegacyTls": self.allow_legacy_tls,
@@ -370,6 +387,7 @@ struct FileConfig {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
+    client_crl: Option<PathBuf>,
     allow_unauthenticated_clients: Option<bool>,
     upstream: Option<String>,
     allow_legacy_tls: Option<bool>,
@@ -436,6 +454,8 @@ pub enum ConfigError {
     MissingTlsMaterial(PathBuf),
     #[error("--client-ca requires --mtls-listen")]
     ClientCaWithoutListener,
+    #[error("--client-crl requires --client-ca")]
+    ClientCrlWithoutCa,
     #[error("--allow-unauthenticated-clients requires --client-ca")]
     UnauthenticatedWithoutClientCa,
     #[error("an upstream HTTPS URL is required")]

@@ -13,7 +13,7 @@ use http::Request;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use sha2::{Digest, Sha256};
@@ -87,7 +87,11 @@ pub fn build_server_config(config: &ProxyConfig) -> Result<Arc<ServerConfig>, Pr
                 "mTLS client CA bundle contains no certificates".to_string(),
             ));
         }
-        let verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+        let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+        if let Some(crl_path) = &config.client_crl {
+            let crls = load_crls(crl_path)?;
+            verifier_builder = verifier_builder.with_crls(crls);
+        }
         let verifier = if config.allow_unauthenticated_clients {
             verifier_builder.allow_unauthenticated().build()
         } else {
@@ -187,6 +191,22 @@ fn load_certificates(path: &std::path::Path) -> Result<Vec<CertificateDer<'stati
         )));
     }
     Ok(certificates)
+}
+
+fn load_crls(
+    path: &std::path::Path,
+) -> Result<Vec<CertificateRevocationListDer<'static>>, ProxyError> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let crls = rustls_pemfile::crls(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ProxyError::Config(format!("{}: {error}", path.display())))?;
+    if crls.is_empty() {
+        return Err(ProxyError::Config(format!(
+            "{} contains no CRLs",
+            path.display()
+        )));
+    }
+    Ok(crls)
 }
 
 fn load_private_key(path: &std::path::Path) -> Result<PrivateKeyDer<'static>, ProxyError> {
