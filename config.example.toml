@@ -4,6 +4,7 @@
 listen = "127.0.0.1:8900"
 upstream = "https://dkg.example.com:9200"
 allow_legacy_tls = false
+allow_plaintext_upstream = false
 # ca_file = "C:\\certs\\dkg-ca.pem"
 # upstream_spki_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 # require_pqc_cert = true

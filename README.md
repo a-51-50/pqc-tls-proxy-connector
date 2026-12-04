@@ -91,6 +91,17 @@ With a private CA:
 cargo run --release -- --upstream https://dkg.internal:9200 --ca-file .\private-ca.pem
 ```
 
+For a **local DKG development node** that only exposes HTTP on loopback, an
+explicit dev escape hatch is available:
+
+```powershell
+cargo run --release -- --upstream http://127.0.0.1:19200 --allow-plaintext-upstream
+```
+
+This is restricted to `127.0.0.1`, `localhost` or `::1`, cannot be combined with
+SPKI pinning or `--require-pqc-cert`, and returns
+`X-PQC-Transport: PLAINTEXT_DEV` plus a warning. Do not use it across a network.
+
 With a local client token:
 
 ```powershell
@@ -183,7 +194,8 @@ TLS 1.3 servers, covering:
 - oversized request body rejection;
 - matching and mismatching SPKI certificate pins;
 - acceptance of a generated ML-DSA-65 certificate under `--require-pqc-cert`;
-- rejection of a classical certificate under `--require-pqc-cert`.
+- rejection of a classical certificate under `--require-pqc-cert`;
+- explicit loopback plaintext dev mode with a loud warning header.
 
 ## Non-goals
 
