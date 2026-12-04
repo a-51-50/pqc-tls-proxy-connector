@@ -228,6 +228,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "rateLimitPerClientPerMinute": state.config.rate_limit_per_client_per_minute,
         "mtlsListen": state.config.mtls_listen.map(|value| value.to_string()),
         "mtlsClientAuth": state.config.client_ca.is_some(),
+        "mtlsCrl": state.config.client_crl.is_some(),
         "allowUnauthenticatedClients": state.config.allow_unauthenticated_clients,
         "http2Upstream": state.config.http2_upstream,
         "note": "X25519MLKEM768 protects key exchange; certificate authentication is validated but PQC certificate authority is not asserted."

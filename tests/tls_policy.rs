@@ -346,6 +346,7 @@ async fn start_proxy_plain_with_rates(
         tls_cert: None,
         tls_key: None,
         client_ca: None,
+        client_crl: None,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("http://127.0.0.1:{}", upstream.port()))
             .expect("upstream URL"),
@@ -418,6 +419,7 @@ async fn start_proxy_with_policy(
         tls_cert: None,
         tls_key: None,
         client_ca: None,
+        client_crl: None,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
@@ -462,6 +464,7 @@ async fn start_proxy_with_foreign_ca(upstream: &Upstream) -> (SocketAddr, TempDi
         tls_cert: None,
         tls_key: None,
         client_ca: None,
+        client_crl: None,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
@@ -505,6 +508,7 @@ async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHan
         tls_cert: None,
         tls_key: None,
         client_ca: None,
+        client_crl: None,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
@@ -1078,8 +1082,7 @@ async fn soak_proxy_requests() {
     let (upstream, _upstream_handle) = start_plain_upstream().await;
     let (proxy, _dir, _handle) = start_proxy_plain(upstream, Some("test-token")).await;
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let request =
-        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let request = "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     let mut tasks = Vec::new();
     for _ in 0..workers {
         tasks.push(tokio::spawn(async move {
