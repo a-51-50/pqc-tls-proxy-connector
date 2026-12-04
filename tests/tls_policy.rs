@@ -270,7 +270,16 @@ async fn start_plain_upstream() -> (SocketAddr, JoinHandle<()>) {
                 break;
             };
             tokio::spawn(async move {
-                let service = service_fn(|_request: hyper::Request<Incoming>| async {
+                let service = service_fn(|request: hyper::Request<Incoming>| async move {
+                    if request.uri().path().contains("/stream") {
+                        return Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(Full::new(Bytes::from("data: one\n\ndata: two\n\n")))
+                                .expect("sse response"),
+                        );
+                    }
                     Ok::<_, Infallible>(
                         hyper::Response::builder()
                             .status(200)
@@ -798,6 +807,34 @@ async fn explicit_plaintext_loopback_upstream_is_dev_mode() {
     )
     .await;
     assert!(health.contains("\"mode\":\"plaintext_dev\""), "{health}");
+}
+
+#[tokio::test]
+async fn sse_upstream_is_streamed_and_marked() {
+    let (upstream, _upstream_handle) = start_plain_upstream().await;
+    let (proxy, _dir, _handle) = start_proxy_plain(upstream, Some("test-token")).await;
+    let response = raw_request(
+        proxy,
+        "GET /api/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("data: one"), "{response}");
+    assert!(response.contains("data: two"), "{response}");
+    assert_eq!(
+        header(&response, "x-pqc-stream").as_deref(),
+        Some("sse"),
+        "{response}"
+    );
+    let metrics = raw_request(
+        proxy,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics.contains("dkg_pqc_proxy_sse_streams_total 1"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]

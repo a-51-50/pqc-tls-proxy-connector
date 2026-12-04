@@ -8,7 +8,7 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
-use http::header::{HeaderName, AUTHORIZATION, CONTENT_LENGTH, HOST};
+use http::header::{HeaderName, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{HeaderMap, HeaderValue, StatusCode, Version};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
@@ -89,6 +89,7 @@ pub struct Metrics {
     pub responses_5xx_total: AtomicU64,
     pub duration_ms_total: AtomicU64,
     pub duration_count: AtomicU64,
+    pub sse_streams_total: AtomicU64,
 }
 
 impl Metrics {
@@ -184,7 +185,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
          dkg_pqc_proxy_duration_ms_total {}\n\
          # HELP dkg_pqc_proxy_duration_count Proxied request duration samples.\n\
          # TYPE dkg_pqc_proxy_duration_count counter\n\
-         dkg_pqc_proxy_duration_count {}\n",
+         dkg_pqc_proxy_duration_count {}\n\
+         # HELP dkg_pqc_proxy_sse_streams_total SSE responses streamed without buffering.\n\
+         # TYPE dkg_pqc_proxy_sse_streams_total counter\n\
+         dkg_pqc_proxy_sse_streams_total {}\n",
         metrics.requests_total.load(Ordering::Relaxed),
         metrics.upstream_hybrid_total.load(Ordering::Relaxed),
         metrics.upstream_legacy_total.load(Ordering::Relaxed),
@@ -200,6 +204,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> String {
         metrics.responses_5xx_total.load(Ordering::Relaxed),
         metrics.duration_ms_total.load(Ordering::Relaxed),
         metrics.duration_count.load(Ordering::Relaxed),
+        metrics.sse_streams_total.load(Ordering::Relaxed),
     )
 }
 
@@ -373,7 +378,72 @@ async fn proxy_handler(
 
     let status = upstream_response.status();
     let upstream_headers = upstream_response.headers().clone();
+    let is_sse = upstream_headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
     let response_body = Limited::new(upstream_response.into_body(), state.config.max_body_bytes);
+    if is_sse {
+        Metrics::inc(&state.metrics.sse_streams_total);
+        match status.as_u16() / 100 {
+            2 => Metrics::inc(&state.metrics.responses_2xx_total),
+            3 => Metrics::inc(&state.metrics.responses_3xx_total),
+            4 => Metrics::inc(&state.metrics.responses_4xx_total),
+            5 => Metrics::inc(&state.metrics.responses_5xx_total),
+            _ => {}
+        }
+        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Metrics::add(&state.metrics.duration_ms_total, duration_ms);
+        Metrics::inc(&state.metrics.duration_count);
+        if state.config.audit_log {
+            info!(
+                method = %parts.method,
+                path = %path,
+                status = status.as_u16(),
+                duration_ms,
+                group = %group,
+                http2,
+                request_bytes,
+                stream = "sse",
+                "proxy audit"
+            );
+        }
+        let mut response = Response::builder()
+            .status(status)
+            .body(Body::new(response_body))
+            .map_err(|error| {
+                ProxyError::Upstream(format!("could not build SSE response: {error}"))
+            })?;
+        let response_connection_tokens = connection_token_set(&upstream_headers);
+        let headers = response.headers_mut();
+        for (name, value) in upstream_headers.iter() {
+            if should_forward_response_header(name, &response_connection_tokens) {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
+        headers.insert(
+            HeaderName::from_static("x-pqc-transport"),
+            HeaderValue::from_str(&group)
+                .map_err(|error| ProxyError::Upstream(format!("invalid group header: {error}")))?,
+        );
+        headers.insert(
+            HeaderName::from_static("x-pqc-http"),
+            HeaderValue::from_static(if http2 { "h2" } else { "http/1.1" }),
+        );
+        headers.insert(
+            HeaderName::from_static("x-pqc-auth"),
+            HeaderValue::from_static(if plaintext {
+                "PLAINTEXT_DEV_UPSTREAM"
+            } else {
+                "CERT_CHAIN_VALIDATED_PQC_AUTH_NOT_ASSERTED"
+            }),
+        );
+        headers.insert(
+            HeaderName::from_static("x-pqc-stream"),
+            HeaderValue::from_static("sse"),
+        );
+        return Ok(response);
+    }
     let response_bytes = match timeout(state.config.timeout, response_body.collect()).await {
         Err(_) => return Err(ProxyError::Timeout),
         Ok(Err(error)) => {
@@ -501,6 +571,7 @@ fn should_forward_request_header(name: &HeaderName, connection_tokens: &HashSet<
             | "x-pqc-transport-warning"
             | "x-pqc-auth"
             | "x-pqc-http"
+            | "x-pqc-stream"
             | "x-dkg-pqc-proxy"
     )
 }
@@ -525,5 +596,6 @@ fn should_forward_response_header(name: &HeaderName, connection_tokens: &HashSet
             | "x-pqc-transport-warning"
             | "x-pqc-auth"
             | "x-pqc-http"
+            | "x-pqc-stream"
     )
 }
