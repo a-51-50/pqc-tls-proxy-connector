@@ -124,6 +124,11 @@ cargo run --release -- --upstream https://dkg.example.com:9200 `
 `dkg_pqc_proxy_rate_limited_total`, and does not contact the upstream. The
 bucket capacity is the per-minute budget and refills continuously.
 
+`--http2-upstream` offers `h2` and `http/1.1` via ALPN and uses HTTP/2 when the
+upstream selects it; otherwise it stays on HTTP/1.1. Responses report the
+selected protocol in `X-PQC-HTTP: h2|http/1.1`, and `/health` reports
+`http2Upstream`.
+
 A TOML config can provide non-secret defaults:
 
 ```toml
@@ -134,6 +139,7 @@ ca_file = "C:\\certs\\dkg-ca.pem"
 max_body_bytes = 10485760
 timeout_secs = 30
 rate_limit_per_minute = 600
+http2_upstream = true
 no_upstream_auth = false
 ```
 
@@ -210,7 +216,8 @@ TLS 1.3 servers, covering:
 - acceptance of a generated ML-DSA-65 certificate under `--require-pqc-cert`;
 - rejection of a classical certificate under `--require-pqc-cert`;
 - explicit loopback plaintext dev mode with a loud warning header;
-- global rate limit returning `429 RATE_LIMITED` and its metric increment.
+- global rate limit returning `429 RATE_LIMITED` and its metric increment;
+- HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`.
 
 ## Non-goals
 
