@@ -635,6 +635,12 @@ async fn explicit_plaintext_loopback_upstream_is_dev_mode() {
         header(&response, "x-pqc-transport-warning").as_deref(),
         Some("PLAINTEXT_DEV_UPSTREAM")
     );
+    let health = raw_request(
+        proxy,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(health.contains("\"mode\":\"plaintext_dev\""), "{health}");
 }
 
 #[tokio::test]

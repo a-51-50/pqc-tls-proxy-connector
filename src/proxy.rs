@@ -57,9 +57,17 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     } else {
         strict_kx_group_names()
     };
+    let mode = if state.config.upstream.scheme() == "http" && state.config.allow_plaintext_upstream
+    {
+        "plaintext_dev"
+    } else if state.config.allow_legacy_tls {
+        "legacy_allowed"
+    } else {
+        "strict_pqc"
+    };
     Json(json!({
         "status": "ok",
-        "mode": if state.config.allow_legacy_tls { "legacy_allowed" } else { "strict_pqc" },
+        "mode": mode,
         "upstream": state.target.authority,
         "tls13Only": true,
         "kxGroups": kx_groups,
