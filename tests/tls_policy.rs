@@ -567,6 +567,68 @@ fn header(response: &str, name: &str) -> Option<String> {
     })
 }
 
+async fn read_until(stream: &mut TcpStream, pattern: &[u8], deadline: Duration) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        let remaining = end.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, stream.read(&mut buffer)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(read)) => {
+                received.extend_from_slice(&buffer[..read]);
+                if received
+                    .windows(pattern.len())
+                    .any(|window| window == pattern)
+                {
+                    break;
+                }
+            }
+            Ok(Err(error)) => panic!("stream read failed: {error}"),
+        }
+    }
+    received
+}
+
+async fn write_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    stream
+        .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+async fn start_slow_sse_upstream() -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow SSE upstream");
+    let addr = listener.local_addr().expect("slow SSE addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await?;
+                write_chunk(&mut stream, b"data: one\n\n").await?;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                write_chunk(&mut stream, b"data: two\n\n").await?;
+                stream.write_all(b"0\r\n\r\n").await?;
+                stream.flush().await?;
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    (addr, handle)
+}
+
 #[tokio::test]
 async fn strict_mode_forwards_over_hybrid_and_injects_auth() {
     let upstream = start_upstream(true, true).await;
@@ -1005,6 +1067,41 @@ async fn sse_upstream_is_streamed_and_marked() {
     assert!(
         metrics.contains("dkg_pqc_proxy_sse_streams_total 1"),
         "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn sse_events_are_forwarded_without_waiting_for_eof() {
+    let (upstream, _upstream_handle) = start_slow_sse_upstream().await;
+    let (proxy, _dir, _handle) = start_proxy_plain(upstream, None).await;
+    let mut stream = TcpStream::connect(proxy).await.expect("connect proxy");
+    stream
+        .write_all(b"GET /api/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write SSE request");
+
+    let started = Instant::now();
+    let first = read_until(&mut stream, b"data: one", Duration::from_secs(3)).await;
+    let first_elapsed = started.elapsed();
+    let first_text = String::from_utf8_lossy(&first);
+    assert!(first_text.starts_with("HTTP/1.1 200"), "{first_text}");
+    assert_eq!(
+        header(&first_text, "x-pqc-stream").as_deref(),
+        Some("sse"),
+        "{first_text}"
+    );
+    assert!(
+        first_elapsed < Duration::from_millis(500),
+        "first SSE event was buffered for {first_elapsed:?}"
+    );
+
+    let second = read_until(&mut stream, b"data: two", Duration::from_secs(3)).await;
+    let total_elapsed = started.elapsed();
+    let second_text = String::from_utf8_lossy(&second);
+    assert!(second_text.contains("data: two"), "{second_text}");
+    assert!(
+        total_elapsed >= Duration::from_millis(500),
+        "second SSE event arrived before the upstream delay: {total_elapsed:?}"
     );
 }
 
