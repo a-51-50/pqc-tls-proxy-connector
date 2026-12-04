@@ -196,8 +196,10 @@ contract; the proxy is not a publish orchestrator.
 - Optional global token-bucket rate limit; `429 RATE_LIMITED` before upstream.
 - Optional structured audit event per request; status/latency/byte metrics.
 - Client token comparison is constant-time.
-- Full request/response bodies are buffered. Streaming/SSE is out of scope for
-  this version; add a streaming path only with explicit backpressure tests.
+- JSON request/response bodies are buffered with a configured byte limit.
+  `text/event-stream` responses are passed through as a stream instead of being
+  buffered; they are marked `X-PQC-STREAM: sse`. A downstream disconnect cancels
+  the upstream stream. Timing/backpressure soak tests are still future work.
 - TLS termination topology matters: if a CDN terminates TLS before the DKG
   origin, the CDN-to-origin leg is not protected by this proxy.
 
@@ -225,6 +227,7 @@ TLS 1.3 servers, covering:
 - explicit loopback plaintext dev mode with a loud warning header;
 - global rate limit returning `429 RATE_LIMITED` and its metric increment;
 - HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;
+- SSE pass-through with `X-PQC-STREAM: sse` and its metric;
 - 32 concurrent requests with status-class metric assertions.
 
 ## Non-goals

@@ -34,8 +34,9 @@ private key.
 
 - `--allow-plaintext-upstream` must not be used across a network or with a
   production DKG node.
-- Upstream HTTP/2, streaming/SSE backpressure, mTLS client authentication and
-  advanced rate limiting are not implemented yet.
+- HTTP/2 and SSE pass-through are implemented; long-running SSE
+  timing/backpressure soak tests and mTLS client authentication are not.
+- The global rate limiter is process-wide, not per client identity.
 - Health/metrics expose operational metadata; bind the listener to loopback or
   a trusted interface.
 - The proxy is a transport component. It does not verify PQC seal signatures or
