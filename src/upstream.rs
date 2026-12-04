@@ -76,6 +76,7 @@ pub struct UpstreamConnection {
     pub stream: Box<dyn AsyncStream>,
     pub group: String,
     pub plaintext: bool,
+    pub http2: bool,
 }
 
 /// Builds a rustls client that offers only TLS 1.3 and, in strict mode, only
@@ -121,7 +122,11 @@ pub fn build_client_config(config: &ProxyConfig) -> Result<Arc<ClientConfig>, Pr
     let mut client = builder.with_root_certificates(roots).with_no_client_auth();
     client.resumption = Resumption::disabled();
     client.enable_early_data = false;
-    client.alpn_protocols = vec![b"http/1.1".to_vec()];
+    client.alpn_protocols = if config.http2_upstream {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     Ok(Arc::new(client))
 }
 
@@ -152,6 +157,7 @@ pub async fn connect_upstream(
             stream: Box::new(tcp),
             group: "PLAINTEXT_DEV".to_string(),
             plaintext: true,
+            http2: false,
         });
     }
 
@@ -177,6 +183,7 @@ pub async fn connect_upstream(
         .negotiated_key_exchange_group()
         .map(|group| format!("{:?}", group.name()))
         .ok_or_else(|| ProxyError::PqcRequired("no negotiated key exchange group".to_string()))?;
+    let http2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
 
     if !config.allow_legacy_tls && group != PQC_GROUP {
         return Err(ProxyError::PqcRequired(group));
@@ -224,6 +231,7 @@ pub async fn connect_upstream(
         stream: Box::new(tls),
         group,
         plaintext: false,
+        http2,
     })
 }
 

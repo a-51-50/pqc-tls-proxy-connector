@@ -126,6 +126,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "maxBodyBytes": state.config.max_body_bytes,
         "timeoutSecs": state.config.timeout.as_secs(),
         "rateLimitPerMinute": state.config.rate_limit_per_minute,
+        "http2Upstream": state.config.http2_upstream,
         "note": "X25519MLKEM768 protects key exchange; certificate authentication is validated but PQC certificate authority is not asserted."
     }))
 }
@@ -263,29 +264,71 @@ async fn proxy_handler(
     };
     let group = connection.group.clone();
     let plaintext = connection.plaintext;
+    let http2 = connection.http2;
     if group == PQC_GROUP {
         Metrics::inc(&state.metrics.upstream_hybrid_total);
     } else {
         Metrics::inc(&state.metrics.upstream_legacy_total);
     }
-
-    let (mut sender, connection_task) =
-        hyper::client::conn::http1::handshake(TokioIo::new(connection.stream))
-            .await
-            .map_err(|error| ProxyError::TlsHandshake(error.to_string()))?;
-    tokio::spawn(async move {
-        if let Err(error) = connection_task.await {
-            debug!(%error, "upstream HTTP/1.1 connection closed");
-        }
-    });
-
-    let upstream_response = timeout(state.config.timeout, sender.send_request(upstream_request))
-        .await
-        .map_err(|_| ProxyError::Timeout)?
-        .map_err(|error| {
-            Metrics::inc(&state.metrics.upstream_errors_total);
-            ProxyError::Http(error)
+    if http2 {
+        let path = upstream_request
+            .uri()
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/");
+        let absolute = format!(
+            "{}://{}{}",
+            state.config.upstream.scheme(),
+            state.target.authority,
+            path
+        );
+        *upstream_request.uri_mut() = absolute.parse().map_err(|error| {
+            ProxyError::Upstream(format!("invalid HTTP/2 absolute URI: {error}"))
         })?;
+    }
+    *upstream_request.version_mut() = if http2 {
+        Version::HTTP_2
+    } else {
+        Version::HTTP_11
+    };
+
+    let upstream_response = if http2 {
+        let (mut sender, connection_task) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(connection.stream),
+        )
+        .await
+        .map_err(|error| ProxyError::TlsHandshake(error.to_string()))?;
+        tokio::spawn(async move {
+            if let Err(error) = connection_task.await {
+                debug!(%error, "upstream HTTP/2 connection closed");
+            }
+        });
+        timeout(state.config.timeout, sender.send_request(upstream_request))
+            .await
+            .map_err(|_| ProxyError::Timeout)?
+            .map_err(|error| {
+                Metrics::inc(&state.metrics.upstream_errors_total);
+                ProxyError::Http(error)
+            })?
+    } else {
+        let (mut sender, connection_task) =
+            hyper::client::conn::http1::handshake(TokioIo::new(connection.stream))
+                .await
+                .map_err(|error| ProxyError::TlsHandshake(error.to_string()))?;
+        tokio::spawn(async move {
+            if let Err(error) = connection_task.await {
+                debug!(%error, "upstream HTTP/1.1 connection closed");
+            }
+        });
+        timeout(state.config.timeout, sender.send_request(upstream_request))
+            .await
+            .map_err(|_| ProxyError::Timeout)?
+            .map_err(|error| {
+                Metrics::inc(&state.metrics.upstream_errors_total);
+                ProxyError::Http(error)
+            })?
+    };
 
     let status = upstream_response.status();
     let upstream_headers = upstream_response.headers().clone();
@@ -316,6 +359,10 @@ async fn proxy_handler(
         HeaderName::from_static("x-pqc-transport"),
         HeaderValue::from_str(&group)
             .map_err(|error| ProxyError::Upstream(format!("invalid group header: {error}")))?,
+    );
+    headers.insert(
+        HeaderName::from_static("x-pqc-http"),
+        HeaderValue::from_static(if http2 { "h2" } else { "http/1.1" }),
     );
     headers.insert(
         HeaderName::from_static("x-pqc-auth"),
@@ -384,6 +431,7 @@ fn should_forward_request_header(name: &HeaderName, connection_tokens: &HashSet<
             | "x-pqc-transport"
             | "x-pqc-transport-warning"
             | "x-pqc-auth"
+            | "x-pqc-http"
             | "x-dkg-pqc-proxy"
     )
 }
@@ -407,5 +455,6 @@ fn should_forward_response_header(name: &HeaderName, connection_tokens: &HashSet
             | "x-pqc-transport"
             | "x-pqc-transport-warning"
             | "x-pqc-auth"
+            | "x-pqc-http"
     )
 }

@@ -79,18 +79,28 @@ fn server_config(
     key: PrivatePkcs8KeyDer<'static>,
     hybrid_only: bool,
 ) -> Arc<ServerConfig> {
+    server_config_alpn(cert, key, hybrid_only, vec![b"http/1.1".to_vec()])
+}
+
+fn server_config_alpn(
+    cert: CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+    hybrid_only: bool,
+    alpn: Vec<Vec<u8>>,
+) -> Arc<ServerConfig> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = if hybrid_only {
         vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
     } else {
         vec![rustls::crypto::aws_lc_rs::kx_group::X25519]
     };
-    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
         .with_no_client_auth()
         .with_single_cert(vec![cert], key.into())
         .expect("server cert");
+    config.alpn_protocols = alpn;
     Arc::new(config)
 }
 
@@ -184,6 +194,71 @@ async fn start_upstream_with_cert(
     }
 }
 
+async fn start_upstream_http2(require_auth: bool) -> Upstream {
+    let (cert, key, ca_pem, spki_sha256) = make_cert();
+    let acceptor = TlsAcceptor::from(server_config_alpn(cert, key, true, vec![b"h2".to_vec()]));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind h2 upstream");
+    let addr = listener.local_addr().expect("h2 upstream addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = service_fn(move |request: hyper::Request<Incoming>| async move {
+                    if require_auth {
+                        let auth = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer test-token" {
+                            return Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(401)
+                                    .body(Full::new(Bytes::from("bad auth")))
+                                    .expect("401"),
+                            );
+                        }
+                    }
+                    let method = request.method().to_string();
+                    let path = request.uri().path().to_string();
+                    let body = request
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|collected| collected.to_bytes())
+                        .unwrap_or_default();
+                    let response = format!("h2-upstream:{}:{}:{}", method, path, body.len());
+                    Ok::<_, Infallible>(
+                        hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from(response)))
+                            .expect("200"),
+                    )
+                });
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await;
+            });
+        }
+    });
+    Upstream {
+        addr,
+        ca_pem,
+        spki_sha256,
+        _handle: handle,
+    }
+}
+
 async fn start_plain_upstream() -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -239,6 +314,7 @@ async fn start_proxy_plain_with_rate(
         max_body_bytes: 1024 * 1024,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute,
+        http2_upstream: false,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -303,6 +379,43 @@ async fn start_proxy_with_policy(
         max_body_bytes,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute: 0,
+        http2_upstream: false,
+    };
+    let state = build_state(config).await.expect("state");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let app = router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    for _ in 0..50 {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (addr, dir, handle)
+}
+
+async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ca_file = dir.path().join("ca.pem");
+    std::fs::write(&ca_file, &upstream.ca_pem).expect("write CA");
+    let config = ProxyConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
+            .expect("upstream URL"),
+        allow_legacy_tls: false,
+        allow_plaintext_upstream: false,
+        ca_file: Some(ca_file),
+        upstream_spki_sha256: None,
+        require_pqc_cert: false,
+        bearer_token: Some(Zeroizing::new("test-token".to_string())),
+        client_token: None,
+        max_body_bytes: 1024 * 1024,
+        timeout: Duration::from_secs(5),
+        rate_limit_per_minute: 0,
+        http2_upstream: true,
     };
     let state = build_state(config).await.expect("state");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
@@ -372,6 +485,37 @@ async fn strict_mode_forwards_over_hybrid_and_injects_auth() {
         Some("X25519MLKEM768")
     );
     assert!(header(&response, "x-pqc-auth").is_some());
+}
+
+#[tokio::test]
+async fn http2_upstream_is_negotiated_and_reported() {
+    let upstream = start_upstream_http2(true).await;
+    let (proxy, _dir, _handle) = start_proxy_http2(&upstream).await;
+    let response = raw_request(
+        proxy,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains("h2-upstream:GET:/api/status:0"),
+        "{response}"
+    );
+    assert_eq!(
+        header(&response, "x-pqc-http").as_deref(),
+        Some("h2"),
+        "{response}"
+    );
+    assert_eq!(
+        header(&response, "x-pqc-transport").as_deref(),
+        Some("X25519MLKEM768")
+    );
+    let health = raw_request(
+        proxy,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(health.contains("\"http2Upstream\":true"), "{health}");
 }
 
 #[tokio::test]

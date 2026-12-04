@@ -75,6 +75,10 @@ pub struct Cli {
     #[arg(long)]
     pub rate_limit_per_minute: Option<u32>,
 
+    /// Offer HTTP/2 via ALPN and use it when the upstream selects h2.
+    #[arg(long)]
+    pub http2_upstream: bool,
+
     /// Print the resolved, redacted configuration and exit.
     #[arg(long)]
     pub print_config: bool,
@@ -94,6 +98,7 @@ pub struct ProxyConfig {
     pub max_body_bytes: usize,
     pub timeout: Duration,
     pub rate_limit_per_minute: u32,
+    pub http2_upstream: bool,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -117,6 +122,7 @@ impl fmt::Debug for ProxyConfig {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("timeout", &self.timeout)
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .field("http2_upstream", &self.http2_upstream)
             .finish()
     }
 }
@@ -212,6 +218,7 @@ impl ProxyConfig {
         if rate_limit_per_minute > 1_000_000 {
             return Err(ConfigError::InvalidRateLimit(rate_limit_per_minute));
         }
+        let http2_upstream = cli.http2_upstream || file.http2_upstream.unwrap_or(false);
 
         Ok(Self {
             listen,
@@ -226,6 +233,7 @@ impl ProxyConfig {
             max_body_bytes,
             timeout: Duration::from_secs(timeout_secs),
             rate_limit_per_minute,
+            http2_upstream,
         })
     }
 
@@ -243,6 +251,7 @@ impl ProxyConfig {
             "maxBodyBytes": self.max_body_bytes,
             "timeoutSecs": self.timeout.as_secs(),
             "rateLimitPerMinute": self.rate_limit_per_minute,
+            "http2Upstream": self.http2_upstream,
         })
     }
 }
@@ -260,6 +269,7 @@ struct FileConfig {
     max_body_bytes: Option<usize>,
     timeout_secs: Option<u64>,
     rate_limit_per_minute: Option<u32>,
+    http2_upstream: Option<bool>,
     no_upstream_auth: Option<bool>,
 }
 
