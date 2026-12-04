@@ -112,6 +112,18 @@ cargo run --release -- --upstream https://dkg.example.com:9200
 
 `--print-config` prints the resolved configuration with secrets redacted.
 
+A process-wide token bucket can bound request volume before auth and upstream
+work:
+
+```powershell
+cargo run --release -- --upstream https://dkg.example.com:9200 `
+  --rate-limit-per-minute 600
+```
+
+`0` disables the limiter. Exhaustion returns `429 RATE_LIMITED`, increments
+`dkg_pqc_proxy_rate_limited_total`, and does not contact the upstream. The
+bucket capacity is the per-minute budget and refills continuously.
+
 A TOML config can provide non-secret defaults:
 
 ```toml
@@ -121,6 +133,7 @@ allow_legacy_tls = false
 ca_file = "C:\\certs\\dkg-ca.pem"
 max_body_bytes = 10485760
 timeout_secs = 30
+rate_limit_per_minute = 600
 no_upstream_auth = false
 ```
 
@@ -133,9 +146,9 @@ GET /health
 GET /metrics
 ```
 
-`/health` reports mode, upstream, TLS 1.3-only, KX groups, auth presence and
-limits. `/metrics` exposes Prometheus-style counters. Neither endpoint is
-proxied upstream.
+`/health` reports mode, upstream, TLS 1.3-only, KX groups, auth presence,
+body/timeout/rate limits. `/metrics` exposes Prometheus-style counters,
+including rate-limit rejections. Neither endpoint is proxied upstream.
 
 ## DKG V10 integration
 
@@ -168,6 +181,7 @@ contract; the proxy is not a publish orchestrator.
   stripped; the upstream token is injected.
 - Request body limit and upstream response body limit (default 10 MiB).
 - Per-request timeout (default 30 s).
+- Optional global token-bucket rate limit; `429 RATE_LIMITED` before upstream.
 - Client token comparison is constant-time.
 - Full request/response bodies are buffered. Streaming/SSE is out of scope for
   this version; add a streaming path only with explicit backpressure tests.
@@ -195,7 +209,8 @@ TLS 1.3 servers, covering:
 - matching and mismatching SPKI certificate pins;
 - acceptance of a generated ML-DSA-65 certificate under `--require-pqc-cert`;
 - rejection of a classical certificate under `--require-pqc-cert`;
-- explicit loopback plaintext dev mode with a loud warning header.
+- explicit loopback plaintext dev mode with a loud warning header;
+- global rate limit returning `429 RATE_LIMITED` and its metric increment.
 
 ## Non-goals
 
