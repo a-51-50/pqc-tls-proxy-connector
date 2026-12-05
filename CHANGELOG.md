@@ -2,6 +2,11 @@
 
 All notable changes to `pqc-tls-proxy-connector` are recorded here.
 
+## [0.1.1] - 2026-12-05
+
+Suite-alignment release. No proxy runtime changes in this patch; the 0.1.0
+transport, mTLS, CRL hot reload, SSE and metrics behavior is unchanged.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
