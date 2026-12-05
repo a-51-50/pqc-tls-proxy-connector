@@ -29,6 +29,8 @@ private key.
   operator CA; client identity is the SHA-256 of the leaf certificate.
 - `--client-crl` rejects revoked client certificates using a CA-signed CRL
   bundle.
+- `--client-material-reload-secs` re-reads the client CA/CRL on handshakes and
+  fails closed if the new material cannot be parsed or built.
 - The per-client token bucket is keyed by certificate fingerprint or peer IP.
 - Only `/api` paths are forwarded, request/response bodies are bounded, and
   upstream failures map to stable fail-closed error codes.
@@ -39,8 +41,10 @@ private key.
 
 - `--allow-plaintext-upstream` must not be used across a network or with a
   production DKG node.
-- HTTP/2 and SSE pass-through are implemented; long-running SSE
-  timing/backpressure soak tests and mTLS client authentication are not.
+- HTTP/2 and SSE pass-through are implemented, including a slow-SSE timing
+  test. A sustained SSE backpressure soak is not covered.
+- Hot reload keeps the startup CA subject hints; a CA subject change needs a
+  restart even though CRL rotation and same-subject CA renewal are picked up.
 - The global rate limiter is process-wide, not per client identity.
 - Health/metrics expose operational metadata; bind the listener to loopback or
   a trusted interface.

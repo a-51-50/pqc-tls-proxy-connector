@@ -126,6 +126,7 @@ cargo run --release -- `
   --tls-key .\certs\proxy-server-key.pem `
   --client-ca .\certs\client-ca.pem `
   --client-crl .\certs\client.crl.pem `
+  --client-material-reload-secs 30 `
   --upstream https://dkg.example.com:9200 `
   --rate-limit-per-client-per-minute 600
 ```
@@ -136,6 +137,10 @@ cargo run --release -- `
   `--allow-unauthenticated-clients` only for a migration window.
 - `--client-crl` rejects revoked client certificates; the PEM CRL must be
   issued by the client CA and current at handshake time.
+- `--client-material-reload-secs` re-reads the client CA and CRL on handshakes
+  after the interval. CRL rotation and same-subject CA renewal no longer need a
+  proxy restart. A changed CA subject still needs a restart because root hints
+  are fixed; a reload parse/build failure fails the handshake closed.
 - mTLS sessions are not resumable, so every connection presents and verifies a
   client certificate.
 - Each connection is identified by the SHA-256 of its client certificate leaf;
@@ -277,6 +282,7 @@ TLS 1.3 servers, covering:
 - explicit loopback plaintext dev mode with a loud warning header;
 - mTLS client certificate acceptance and anonymous-client rejection;
 - revoked client certificate rejection via a CA-signed CRL;
+- CRL hot reload without restart, preserving a still-valid client certificate;
 - global rate limit returning `429 RATE_LIMITED` and its metric increment;
 - per-client rate limit returning `429 CLIENT_RATE_LIMITED` independently;
 - HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;
