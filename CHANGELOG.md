@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to `pqc-tls-proxy-connector` are recorded here.
+
+## [0.1.0] - 2026-12-05
+
+### Added
+
+- Strict TLS 1.3 reverse proxy with `X25519MLKEM768` only by default, negotiated
+  group verification and no silent fallback.
+- Private CA, optional SPKI pinning and `--require-pqc-cert` ML-DSA certificate
+  policy checks for the upstream.
+- HTTP/2 ALPN with HTTP/1.1 fallback and SSE pass-through marked
+  `X-PQC-STREAM: sse`.
+- Bearer-token authentication, path allowlist, request/response body limits,
+  timeouts, global and per-client token buckets.
+- Prometheus-style metrics, structured audit events and graceful shutdown.
+- Optional mTLS listener with client CA, CA-signed CRL revocation, no session
+  resumption and per-certificate rate-limit identity.
+- Hot reload of client CA/CRL material via `--client-material-reload-secs`, with
+  SHA-256 change detection, atomic verifier swap and fail-closed reload errors.
+- Slow-SSE timing test and a 64 MiB paused-reader backpressure soak.
+- Real TLS integration tests, ML-DSA certificate policy tests, SPKI pin tests,
+  mTLS/CRL tests, concurrency and an opt-in soak.
+
+### Security
+
+- Only loopback plaintext upstream mode is available and it is explicitly
+  reported as `plaintext_dev`.
+- Auth headers from clients are stripped; the proxy injects the DKG bearer
+  token from its environment.
+- mTLS sessions are not resumable, so every connection re-verifies the client
+  certificate.
+- Reload failures fail the handshake closed instead of using stale material.
+
+### Known limitations
+
+- Not a FIPS 140-3 validated module.
+- A client CA subject change still needs a restart; root hints are fixed at
+  startup.
+- The proxy is a transport edge; it does not verify PQC seal signatures or DKG
+  authorship.
+- A live remote multi-node DKG deployment remains external work.
