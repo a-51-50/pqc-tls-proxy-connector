@@ -11,6 +11,7 @@ use rustls::ServerConfig;
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -330,7 +331,14 @@ async fn start_proxy_plain_with_rate(
     bearer_token: Option<&str>,
     rate_limit_per_minute: u32,
 ) -> (SocketAddr, TempDir, JoinHandle<()>) {
-    start_proxy_plain_with_rates(upstream, bearer_token, rate_limit_per_minute, 0).await
+    start_proxy_plain_with_rates(
+        upstream,
+        bearer_token,
+        rate_limit_per_minute,
+        0,
+        1024 * 1024,
+    )
+    .await
 }
 
 async fn start_proxy_plain_with_rates(
@@ -338,6 +346,7 @@ async fn start_proxy_plain_with_rates(
     bearer_token: Option<&str>,
     rate_limit_per_minute: u32,
     rate_limit_per_client_per_minute: u32,
+    max_body_bytes: usize,
 ) -> (SocketAddr, TempDir, JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = ProxyConfig {
@@ -358,7 +367,7 @@ async fn start_proxy_plain_with_rates(
         require_pqc_cert: false,
         bearer_token: bearer_token.map(|token| Zeroizing::new(token.to_string())),
         client_token: None,
-        max_body_bytes: 1024 * 1024,
+        max_body_bytes,
         timeout: Duration::from_secs(5),
         rate_limit_per_minute,
         rate_limit_per_client_per_minute,
@@ -379,6 +388,14 @@ async fn start_proxy_plain_with_rates(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     (addr, dir, handle)
+}
+
+async fn start_proxy_plain_with_limit(
+    upstream: SocketAddr,
+    bearer_token: Option<&str>,
+    max_body_bytes: usize,
+) -> (SocketAddr, TempDir, JoinHandle<()>) {
+    start_proxy_plain_with_rates(upstream, bearer_token, 0, 0, max_body_bytes).await
 }
 
 async fn start_proxy(
@@ -631,6 +648,49 @@ async fn start_slow_sse_upstream() -> (SocketAddr, JoinHandle<()>) {
         }
     });
     (addr, handle)
+}
+
+async fn start_large_sse_upstream(
+    total_bytes: usize,
+) -> (SocketAddr, JoinHandle<()>, Arc<AtomicU64>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind large SSE upstream");
+    let addr = listener.local_addr().expect("large SSE addr");
+    let written = Arc::new(AtomicU64::new(0));
+    let written_for_task = written.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let written = written_for_task.clone();
+            tokio::spawn(async move {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await?;
+                let payload = vec![b'x'; 64 * 1024];
+                let mut sent = 0usize;
+                while sent < total_bytes {
+                    let take = (total_bytes - sent).min(payload.len());
+                    stream.write_all(format!("{take:x}\r\n").as_bytes()).await?;
+                    stream.write_all(&payload[..take]).await?;
+                    stream.write_all(b"\r\n").await?;
+                    stream.flush().await?;
+                    sent += take;
+                    written.fetch_add(take as u64, Ordering::Relaxed);
+                }
+                stream.write_all(b"0\r\n\r\n").await?;
+                stream.flush().await?;
+                Ok::<_, std::io::Error>(())
+            });
+        }
+    });
+    (addr, handle, written)
 }
 
 #[tokio::test]
@@ -1023,7 +1083,7 @@ async fn explicit_plaintext_loopback_upstream_is_dev_mode() {
 async fn per_client_rate_limit_returns_client_rate_limited() {
     let (upstream, _upstream_handle) = start_plain_upstream().await;
     let (proxy, _dir, _handle) =
-        start_proxy_plain_with_rates(upstream, Some("test-token"), 0, 2).await;
+        start_proxy_plain_with_rates(upstream, Some("test-token"), 0, 2, 1024 * 1024).await;
     let request = "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     assert!(raw_request(proxy, request)
         .await
@@ -1107,6 +1167,57 @@ async fn sse_events_are_forwarded_without_waiting_for_eof() {
         total_elapsed >= Duration::from_millis(500),
         "second SSE event arrived before the upstream delay: {total_elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn sse_backpressure_bounds_upstream_buffering() {
+    const TOTAL: usize = 64 * 1024 * 1024;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+
+    let (upstream, _upstream_handle, written) = start_large_sse_upstream(TOTAL).await;
+    let (proxy, _dir, _handle) =
+        start_proxy_plain_with_limit(upstream, None, 128 * 1024 * 1024).await;
+    let mut stream = TcpStream::connect(proxy).await.expect("connect proxy");
+    stream
+        .write_all(
+            b"GET /api/backpressure HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write backpressure request");
+
+    let headers = read_until(&mut stream, b"\r\n\r\n", Duration::from_secs(5)).await;
+    let header_text = String::from_utf8_lossy(&headers);
+    assert!(header_text.starts_with("HTTP/1.1 200"), "{header_text}");
+
+    // Stop reading. A streaming proxy fills the socket buffers and then stops
+    // polling the upstream; a buffering proxy would drain the whole stream.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let paused_bytes = written.load(Ordering::Relaxed);
+    assert!(
+        paused_bytes < TOTAL as u64,
+        "upstream wrote the whole {TOTAL}-byte stream while downstream was paused"
+    );
+    assert!(
+        paused_bytes <= LIMIT,
+        "upstream buffered {paused_bytes} bytes while downstream was paused (limit {LIMIT})"
+    );
+
+    // Resume reading; the remainder must still flow and the upstream must finish.
+    let mut received = headers.len();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), stream.read(&mut buffer)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(read)) => received += read,
+            Ok(Err(error)) => panic!("stream read failed: {error}"),
+            Err(_) => panic!("timed out draining the backpressure stream"),
+        }
+    }
+    assert!(
+        received > TOTAL,
+        "received {received} wire bytes for a {TOTAL}-byte payload"
+    );
+    assert_eq!(written.load(Ordering::Relaxed), TOTAL as u64);
 }
 
 #[tokio::test]
