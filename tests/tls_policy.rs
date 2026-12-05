@@ -347,6 +347,7 @@ async fn start_proxy_plain_with_rates(
         tls_key: None,
         client_ca: None,
         client_crl: None,
+        client_material_reload_secs: 0,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("http://127.0.0.1:{}", upstream.port()))
             .expect("upstream URL"),
@@ -420,6 +421,7 @@ async fn start_proxy_with_policy(
         tls_key: None,
         client_ca: None,
         client_crl: None,
+        client_material_reload_secs: 0,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
@@ -465,6 +467,7 @@ async fn start_proxy_with_foreign_ca(upstream: &Upstream) -> (SocketAddr, TempDi
         tls_key: None,
         client_ca: None,
         client_crl: None,
+        client_material_reload_secs: 0,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),
@@ -509,6 +512,7 @@ async fn start_proxy_http2(upstream: &Upstream) -> (SocketAddr, TempDir, JoinHan
         tls_key: None,
         client_ca: None,
         client_crl: None,
+        client_material_reload_secs: 0,
         allow_unauthenticated_clients: false,
         upstream: Url::parse(&format!("https://127.0.0.1:{}", upstream.addr.port()))
             .expect("upstream URL"),

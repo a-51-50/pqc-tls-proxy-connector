@@ -62,6 +62,29 @@ fn issued(
     (cert, key)
 }
 
+fn make_crl(ca: &Ca, revoked: &[u64], number: u64) -> String {
+    CertificateRevocationListParams {
+        this_update: date_time_ymd(2026, 1, 1),
+        next_update: date_time_ymd(2030, 1, 1),
+        crl_number: SerialNumber::from(number),
+        issuing_distribution_point: None,
+        revoked_certs: revoked
+            .iter()
+            .map(|serial| RevokedCertParams {
+                serial_number: SerialNumber::from(*serial),
+                revocation_time: date_time_ymd(2026, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&*ca.issuer)
+    .expect("CRL")
+    .pem()
+    .expect("CRL PEM")
+}
+
 fn proxy_config(
     dir: &std::path::Path,
     server_cert: &rcgen::Certificate,
@@ -84,6 +107,7 @@ fn proxy_config(
         tls_key: Some(server_key_path),
         client_ca: Some(ca_path),
         client_crl: client_crl.map(std::path::Path::to_path_buf),
+        client_material_reload_secs: 0,
         allow_unauthenticated_clients: false,
         upstream: Url::parse("https://127.0.0.1:1").expect("upstream"),
         allow_legacy_tls: false,
@@ -247,6 +271,89 @@ async fn mtls_rejects_revoked_client_certificate() {
         result.is_err(),
         "revoked client certificate must be rejected: {result:?}"
     );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mtls_reloads_crl_without_restart() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ca = make_ca();
+    let (server_cert, server_key) = issued(&ca, ExtendedKeyUsagePurpose::ServerAuth, true, None);
+    let (client_a_cert, client_a_key) = issued(
+        &ca,
+        ExtendedKeyUsagePurpose::ClientAuth,
+        false,
+        Some(SerialNumber::from(42u64)),
+    );
+    let (client_b_cert, client_b_key) = issued(
+        &ca,
+        ExtendedKeyUsagePurpose::ClientAuth,
+        false,
+        Some(SerialNumber::from(43u64)),
+    );
+
+    let crl_path = dir.path().join("client.crl.pem");
+    std::fs::write(&crl_path, make_crl(&ca, &[], 1)).expect("initial CRL");
+    let mut config = proxy_config(
+        dir.path(),
+        &server_cert,
+        &server_key,
+        &ca,
+        0,
+        Some(&crl_path),
+    );
+    config.client_material_reload_secs = 1;
+
+    let state = build_state(config.clone()).await.expect("state");
+    let server_config = mtls::build_server_config(&config).expect("mTLS config");
+    let listener = TcpListener::bind(config.mtls_listen.unwrap())
+        .await
+        .expect("bind mTLS");
+    let addr = listener.local_addr().expect("mTLS addr");
+    let handle = tokio::spawn(async move {
+        let _ = mtls::serve(listener, state, server_config, true).await;
+    });
+
+    let client_a = client_config(
+        &ca,
+        Some((
+            client_a_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_a_key.serialize_der())),
+        )),
+    );
+    let client_b = client_config(
+        &ca,
+        Some((
+            client_b_cert.der().clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_b_key.serialize_der())),
+        )),
+    );
+
+    let first = request_path(addr, client_a.clone(), "/health")
+        .await
+        .expect("client A before revocation");
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(
+        first.contains("\"mtlsClientMaterialReloadSecs\":1"),
+        "{first}"
+    );
+    let second = request_path(addr, client_b.clone(), "/health")
+        .await
+        .expect("client B before revocation");
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+
+    std::fs::write(&crl_path, make_crl(&ca, &[42], 2)).expect("revoking CRL");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let denied = request_path(addr, client_a, "/health").await;
+    assert!(
+        denied.is_err(),
+        "revoked client must be rejected after hot reload: {denied:?}"
+    );
+    let allowed = request_path(addr, client_b, "/health")
+        .await
+        .expect("valid client after CRL reload");
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
     handle.abort();
 }
 

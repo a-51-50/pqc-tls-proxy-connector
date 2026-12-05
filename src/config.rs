@@ -51,6 +51,10 @@ pub struct Cli {
     #[arg(long)]
     pub client_crl: Option<PathBuf>,
 
+    /// Reload client CA/CRL files after this many seconds (0 = disabled).
+    #[arg(long, default_value_t = 0)]
+    pub client_material_reload_secs: u64,
+
     /// With --client-ca, allow clients without a certificate (still TLS).
     #[arg(long)]
     pub allow_unauthenticated_clients: bool,
@@ -124,6 +128,7 @@ pub struct ProxyConfig {
     pub tls_key: Option<PathBuf>,
     pub client_ca: Option<PathBuf>,
     pub client_crl: Option<PathBuf>,
+    pub client_material_reload_secs: u64,
     pub allow_unauthenticated_clients: bool,
     pub upstream: Url,
     pub allow_legacy_tls: bool,
@@ -150,6 +155,10 @@ impl fmt::Debug for ProxyConfig {
             .field("tls_key", &self.tls_key.as_ref().map(|_| "<path>"))
             .field("client_ca", &self.client_ca)
             .field("client_crl", &self.client_crl)
+            .field(
+                "client_material_reload_secs",
+                &self.client_material_reload_secs,
+            )
             .field(
                 "allow_unauthenticated_clients",
                 &self.allow_unauthenticated_clients,
@@ -241,6 +250,14 @@ impl ProxyConfig {
             || file.allow_unauthenticated_clients.unwrap_or(false);
         if allow_unauthenticated_clients && client_ca.is_none() {
             return Err(ConfigError::UnauthenticatedWithoutClientCa);
+        }
+        let client_material_reload_secs = if cli.client_material_reload_secs > 0 {
+            cli.client_material_reload_secs
+        } else {
+            file.client_material_reload_secs.unwrap_or(0)
+        };
+        if client_material_reload_secs > 0 && client_ca.is_none() {
+            return Err(ConfigError::ReloadWithoutClientCa);
         }
 
         let allow_plaintext_upstream =
@@ -335,6 +352,7 @@ impl ProxyConfig {
             tls_key,
             client_ca,
             client_crl,
+            client_material_reload_secs,
             allow_unauthenticated_clients,
             upstream,
             allow_legacy_tls,
@@ -360,6 +378,7 @@ impl ProxyConfig {
             "tlsCert": self.tls_cert.as_ref().map(|path| path.display().to_string()),
             "clientCa": self.client_ca.as_ref().map(|path| path.display().to_string()),
             "clientCrl": self.client_crl.as_ref().map(|path| path.display().to_string()),
+            "clientMaterialReloadSecs": self.client_material_reload_secs,
             "allowUnauthenticatedClients": self.allow_unauthenticated_clients,
             "upstream": self.upstream.as_str(),
             "allowLegacyTls": self.allow_legacy_tls,
@@ -388,6 +407,7 @@ struct FileConfig {
     tls_key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
     client_crl: Option<PathBuf>,
+    client_material_reload_secs: Option<u64>,
     allow_unauthenticated_clients: Option<bool>,
     upstream: Option<String>,
     allow_legacy_tls: Option<bool>,
@@ -456,6 +476,8 @@ pub enum ConfigError {
     ClientCaWithoutListener,
     #[error("--client-crl requires --client-ca")]
     ClientCrlWithoutCa,
+    #[error("--client-material-reload-secs requires --client-ca")]
+    ReloadWithoutClientCa,
     #[error("--allow-unauthenticated-clients requires --client-ca")]
     UnauthenticatedWithoutClientCa,
     #[error("an upstream HTTPS URL is required")]

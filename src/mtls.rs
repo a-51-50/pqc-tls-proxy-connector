@@ -12,15 +12,21 @@ use axum::body::Body;
 use http::Request;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
+};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
@@ -75,29 +81,8 @@ pub fn build_server_config(config: &ProxyConfig) -> Result<Arc<ServerConfig>, Pr
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| ProxyError::Config(format!("mTLS TLS 1.3 config: {error}")))?;
 
-    let mut server = if let Some(client_ca) = &config.client_ca {
-        let mut roots = RootCertStore::empty();
-        for certificate in load_certificates(client_ca)? {
-            roots.add(certificate).map_err(|error| {
-                ProxyError::Config(format!("invalid mTLS client CA certificate: {error}"))
-            })?;
-        }
-        if roots.is_empty() {
-            return Err(ProxyError::Config(
-                "mTLS client CA bundle contains no certificates".to_string(),
-            ));
-        }
-        let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
-        if let Some(crl_path) = &config.client_crl {
-            let crls = load_crls(crl_path)?;
-            verifier_builder = verifier_builder.with_crls(crls);
-        }
-        let verifier = if config.allow_unauthenticated_clients {
-            verifier_builder.allow_unauthenticated().build()
-        } else {
-            verifier_builder.build()
-        }
-        .map_err(|error| ProxyError::Config(format!("mTLS client verifier: {error}")))?;
+    let mut server = if config.client_ca.is_some() {
+        let verifier = build_reloadable_client_verifier(config)?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates, key)
@@ -115,6 +100,212 @@ pub fn build_server_config(config: &ProxyConfig) -> Result<Arc<ServerConfig>, Pr
     Ok(Arc::new(server))
 }
 
+fn build_reloadable_client_verifier(
+    config: &ProxyConfig,
+) -> Result<Arc<dyn ClientCertVerifier>, ProxyError> {
+    let verifier = build_client_verifier(config)?;
+    if config.client_material_reload_secs == 0 {
+        return Ok(verifier);
+    }
+    let ca_path = config
+        .client_ca
+        .clone()
+        .ok_or_else(|| ProxyError::Config("mTLS client CA is not configured".to_string()))?;
+    let fingerprint = MaterialFingerprint::read(&ca_path, config.client_crl.as_deref())?;
+    let root_hints = verifier.root_hint_subjects().to_vec();
+    Ok(Arc::new(ReloadingClientVerifier {
+        ca_path,
+        crl_path: config.client_crl.clone(),
+        allow_unauthenticated: config.allow_unauthenticated_clients,
+        reload_interval: Duration::from_secs(config.client_material_reload_secs),
+        root_hints,
+        inner: RwLock::new(verifier),
+        reload: Mutex::new(ReloadState {
+            last_check: Instant::now(),
+            fingerprint,
+        }),
+    }))
+}
+
+fn build_client_verifier(config: &ProxyConfig) -> Result<Arc<dyn ClientCertVerifier>, ProxyError> {
+    let ca_path = config
+        .client_ca
+        .as_ref()
+        .ok_or_else(|| ProxyError::Config("mTLS client CA is not configured".to_string()))?;
+    build_client_verifier_paths(
+        ca_path,
+        config.client_crl.as_deref(),
+        config.allow_unauthenticated_clients,
+    )
+}
+
+fn build_client_verifier_paths(
+    ca_path: &Path,
+    crl_path: Option<&Path>,
+    allow_unauthenticated: bool,
+) -> Result<Arc<dyn ClientCertVerifier>, ProxyError> {
+    let mut roots = RootCertStore::empty();
+    for certificate in load_certificates(ca_path)? {
+        roots.add(certificate).map_err(|error| {
+            ProxyError::Config(format!("invalid mTLS client CA certificate: {error}"))
+        })?;
+    }
+    if roots.is_empty() {
+        return Err(ProxyError::Config(
+            "mTLS client CA bundle contains no certificates".to_string(),
+        ));
+    }
+    let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+    if let Some(crl_path) = crl_path {
+        verifier_builder = verifier_builder.with_crls(load_crls(crl_path)?);
+    }
+    let verifier = if allow_unauthenticated {
+        verifier_builder.allow_unauthenticated().build()
+    } else {
+        verifier_builder.build()
+    }
+    .map_err(|error| ProxyError::Config(format!("mTLS client verifier: {error}")))?;
+    Ok(verifier)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    sha256: [u8; 32],
+}
+
+impl FileFingerprint {
+    fn read(path: &Path) -> Result<Self, ProxyError> {
+        let bytes = std::fs::read(path)?;
+        Ok(Self {
+            sha256: Sha256::digest(&bytes).into(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaterialFingerprint {
+    ca: FileFingerprint,
+    crl: Option<FileFingerprint>,
+}
+
+impl MaterialFingerprint {
+    fn read(ca_path: &Path, crl_path: Option<&Path>) -> Result<Self, ProxyError> {
+        Ok(Self {
+            ca: FileFingerprint::read(ca_path)?,
+            crl: crl_path.map(FileFingerprint::read).transpose()?,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ReloadState {
+    last_check: Instant,
+    fingerprint: MaterialFingerprint,
+}
+
+/// Client verifier that re-reads the CA and CRL files on handshake after the
+/// configured interval. Root hint subjects stay fixed to the startup CA, so a
+/// CA subject change still requires a restart; CRL rotation and CA renewal with
+/// the same subject are picked up without one.
+#[derive(Debug)]
+struct ReloadingClientVerifier {
+    ca_path: PathBuf,
+    crl_path: Option<PathBuf>,
+    allow_unauthenticated: bool,
+    reload_interval: Duration,
+    root_hints: Vec<DistinguishedName>,
+    inner: RwLock<Arc<dyn ClientCertVerifier>>,
+    reload: Mutex<ReloadState>,
+}
+
+impl ReloadingClientVerifier {
+    fn maybe_reload(&self) -> Result<(), rustls::Error> {
+        let mut state = self
+            .reload
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.last_check.elapsed() < self.reload_interval {
+            return Ok(());
+        }
+        state.last_check = Instant::now();
+        let fingerprint = MaterialFingerprint::read(&self.ca_path, self.crl_path.as_deref())
+            .map_err(|error| rustls::Error::General(format!("mTLS material reload: {error}")))?;
+        if fingerprint == state.fingerprint {
+            return Ok(());
+        }
+        let verifier = build_client_verifier_paths(
+            &self.ca_path,
+            self.crl_path.as_deref(),
+            self.allow_unauthenticated,
+        )
+        .map_err(|error| rustls::Error::General(format!("mTLS material reload: {error}")))?;
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = verifier;
+        state.fingerprint = fingerprint;
+        info!("mTLS client CA/CRL material reloaded");
+        Ok(())
+    }
+
+    fn current(&self) -> Arc<dyn ClientCertVerifier> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl ClientCertVerifier for ReloadingClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        !self.allow_unauthenticated
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.root_hints
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.maybe_reload()?;
+        self.current()
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.current().supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.current().requires_raw_public_keys()
+    }
+}
 /// Accepts TLS/mTLS connections until the listener is dropped. Each connection
 /// carries a `ClientIdentity` extension into the axum router.
 pub async fn serve(
