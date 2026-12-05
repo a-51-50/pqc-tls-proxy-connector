@@ -246,8 +246,9 @@ contract; the proxy is not a publish orchestrator.
 - JSON request/response bodies are buffered with a configured byte limit.
   `text/event-stream` responses are passed through as a stream instead of being
   buffered; they are marked `X-PQC-STREAM: sse`. A downstream disconnect cancels
-  the upstream stream. A slow-SSE test verifies the first event is forwarded
-  before upstream EOF; sustained backpressure soaking remains future work.
+  the upstream stream. A slow-SSE timing test proves the first event is forwarded
+  before upstream EOF, and a 64 MiB paused-reader soak proves the upstream is
+  backpressured instead of fully buffered.
 - TLS termination topology matters: if a CDN terminates TLS before the DKG
   origin, the CDN-to-origin leg is not protected by this proxy.
 
@@ -288,6 +289,7 @@ TLS 1.3 servers, covering:
 - HTTP/2 ALPN negotiation against a local h2 TLS upstream and `X-PQC-HTTP: h2`;
 - SSE pass-through with `X-PQC-STREAM: sse` and its metric;
 - slow-SSE timing proving events are forwarded without waiting for upstream EOF;
+- a 64 MiB paused-reader soak proving upstream backpressure instead of buffering;
 - 32 concurrent requests with status-class metric assertions;
 - an opt-in soak run (`PQC_PROXY_SOAK_SECS`, default 30; `PQC_PROXY_SOAK_WORKERS`,
   default 4) with a status-metric consistency check.

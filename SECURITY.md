@@ -41,10 +41,9 @@ private key.
 
 - `--allow-plaintext-upstream` must not be used across a network or with a
   production DKG node.
-- HTTP/2 and SSE pass-through are implemented, including a slow-SSE timing
-  test. A sustained SSE backpressure soak is not covered.
-- Hot reload keeps the startup CA subject hints; a CA subject change needs a
-  restart even though CRL rotation and same-subject CA renewal are picked up.
+- HTTP/2 and SSE pass-through are implemented, including slow-SSE timing and a
+  paused-reader backpressure soak. A CA subject change needs a restart even
+  though CRL rotation and same-subject CA renewal are picked up.
 - The global rate limiter is process-wide, not per client identity.
 - Health/metrics expose operational metadata; bind the listener to loopback or
   a trusted interface.
