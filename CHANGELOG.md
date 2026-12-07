@@ -2,6 +2,17 @@
 
 All notable changes to `pqc-tls-proxy-connector` are recorded here.
 
+## [0.1.4] - 2026-12-07
+
+### Security
+
+- `--require-pqc-cert` now checks the outer certificate signature algorithm;
+  a mismatched inner TBS field cannot satisfy the policy.
+- Upstream URLs containing credentials are rejected.
+- SSE responses now carry the same plaintext/legacy transport warning header as
+  buffered responses.
+- Release profile uses `panic = "abort"`.
+
 ## [0.1.3] - 2026-12-07
 
 ### Fixed

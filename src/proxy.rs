@@ -558,6 +558,7 @@ async fn proxy_handler(
                 "CERT_CHAIN_VALIDATED_PQC_AUTH_NOT_ASSERTED"
             }),
         );
+        insert_transport_warning(headers, plaintext, &group);
         headers.insert(
             HeaderName::from_static("x-pqc-stream"),
             HeaderValue::from_static("sse"),
@@ -621,6 +622,7 @@ async fn proxy_handler(
         );
         warn!(%group, "legacy upstream key exchange accepted");
     }
+    insert_transport_warning(headers, plaintext, &group);
     headers.insert(
         CONTENT_LENGTH,
         HeaderValue::from_str(&response_content_length.to_string())
@@ -715,6 +717,22 @@ fn should_forward_request_header(name: &HeaderName, connection_tokens: &HashSet<
             | "x-pqc-stream"
             | "x-dkg-pqc-proxy"
     )
+}
+
+fn insert_transport_warning(headers: &mut HeaderMap, plaintext: bool, group: &str) {
+    if plaintext {
+        headers.insert(
+            HeaderName::from_static("x-pqc-transport-warning"),
+            HeaderValue::from_static("PLAINTEXT_DEV_UPSTREAM"),
+        );
+        warn!("plaintext loopback upstream accepted; this is a development mode");
+    } else if group != PQC_GROUP {
+        headers.insert(
+            HeaderName::from_static("x-pqc-transport-warning"),
+            HeaderValue::from_static("LEGACY_ECC_ONLY"),
+        );
+        warn!(%group, "legacy upstream key exchange accepted");
+    }
 }
 
 fn should_forward_response_header(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {

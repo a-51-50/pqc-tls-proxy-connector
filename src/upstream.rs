@@ -30,6 +30,11 @@ impl UpstreamTarget {
                 "upstream must use http:// or https://".to_string(),
             ));
         }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(ProxyError::Config(
+                "upstream URL must not contain credentials".to_string(),
+            ));
+        }
         let host = url
             .host_str()
             .ok_or_else(|| ProxyError::Config("upstream URL has no host".to_string()))?
@@ -249,11 +254,9 @@ fn certificate_algorithms(certificate_der: &[u8]) -> Result<(String, String), Pr
     let (_, certificate) = x509_parser::parse_x509_certificate(certificate_der)
         .map_err(|error| ProxyError::TlsHandshake(format!("leaf certificate parse: {error}")))?;
     Ok((
-        certificate
-            .tbs_certificate
-            .signature
-            .algorithm
-            .to_id_string(),
+        // Use the outer certificate signature algorithm. The inner TBS field
+        // is redundant and a mismatch must not satisfy the PQC policy.
+        certificate.signature_algorithm.algorithm.to_id_string(),
         certificate
             .tbs_certificate
             .subject_pki
