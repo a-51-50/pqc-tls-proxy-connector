@@ -2,6 +2,25 @@
 
 All notable changes to `pqc-tls-proxy-connector` are recorded here.
 
+## [0.1.3] - 2026-12-07
+
+### Fixed
+
+- Client-token authentication now runs before the shared global rate limit;
+  unauthenticated attempts use a separate per-client failure bucket, so they
+  cannot exhaust the budget used by valid clients.
+- Path allowlisting rejects dot segments and percent-encoded separators before
+  forwarding.
+- The mTLS listener now stops accepting on shutdown and drains active
+  connections for up to 30 seconds, matching the plaintext listener.
+- Oversized upstream responses now map to `502 UPSTREAM_RESPONSE_TOO_LARGE`
+  instead of a generic upstream error.
+
+### Tests
+
+- Added path-traversal, oversized-response and mTLS shutdown coverage
+  (32 active tests + 1 opt-in soak).
+
 ## [0.1.2] - 2026-12-05
 
 Suite-alignment release. No proxy runtime changes since 0.1.1; the transport,

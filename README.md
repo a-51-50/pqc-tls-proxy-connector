@@ -240,10 +240,16 @@ contract; the proxy is not a publish orchestrator.
 - Request body limit and upstream response body limit (default 10 MiB).
 - Per-request timeout (default 30 s).
 - Optional global token-bucket rate limit; `429 RATE_LIMITED` before upstream.
+  Unauthenticated attempts use a separate per-client failure bucket and cannot
+  exhaust the shared authenticated budget.
 - Optional structured audit event per request; status/latency/byte metrics.
-- Graceful shutdown drains active connections for up to 30 seconds.
+- Graceful shutdown drains active connections on both the plaintext and mTLS
+  listeners for up to 30 seconds.
 - Client token comparison is constant-time.
+- Path allowlisting rejects dot segments and percent-encoded separators before
+  forwarding.
 - JSON request/response bodies are buffered with a configured byte limit.
+  Oversized upstream responses return `502 UPSTREAM_RESPONSE_TOO_LARGE`.
   `text/event-stream` responses are passed through as a stream instead of being
   buffered; they are marked `X-PQC-STREAM: sse`. A downstream disconnect cancels
   the upstream stream. A slow-SSE timing test proves the first event is forwarded
