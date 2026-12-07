@@ -11,7 +11,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use http::header::{HeaderName, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{HeaderMap, HeaderValue, StatusCode, Version};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper_util::rt::TokioIo;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -31,6 +31,8 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub client_rate_limiter: PerClientRateLimiter,
 }
+
+const AUTH_FAILURE_LIMIT_PER_MINUTE: u32 = 30;
 
 /// Process-wide token bucket. The bucket capacity is the configured per-minute
 /// budget and refills continuously at `budget / 60` tokens per second.
@@ -314,28 +316,13 @@ async fn proxy_handler(
 
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
-    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
+    if !is_allowed_path(path) {
         return Err(ProxyError::BadRequest(
             "this proxy only forwards /api/ and /.well-known/ paths".to_string(),
         ));
     }
 
-    if !state.rate_limiter.allow(state.config.rate_limit_per_minute) {
-        Metrics::inc(&state.metrics.rate_limited_total);
-        warn!(path = %path, "proxy rate limit exceeded");
-        return Err(ProxyError::RateLimited);
-    }
-
     let client_key = identity.rate_key();
-    if !state
-        .client_rate_limiter
-        .allow(&client_key, state.config.rate_limit_per_client_per_minute)
-    {
-        Metrics::inc(&state.metrics.client_rate_limited_total);
-        warn!(path = %path, client = %client_key, "per-client rate limit exceeded");
-        return Err(ProxyError::ClientRateLimited);
-    }
-
     if let Some(expected) = &state.config.client_token {
         let provided = parts
             .headers
@@ -344,8 +331,34 @@ async fn proxy_handler(
             .unwrap_or("");
         if provided.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
             Metrics::inc(&state.metrics.client_auth_failures_total);
+            // Do not let unauthenticated attempts consume the shared budget
+            // used by valid clients. A separate per-client failure bucket
+            // bounds brute force without starving authenticated traffic.
+            let failure_key = format!("authfail:{client_key}");
+            if !state
+                .client_rate_limiter
+                .allow(&failure_key, AUTH_FAILURE_LIMIT_PER_MINUTE)
+            {
+                Metrics::inc(&state.metrics.rate_limited_total);
+                return Err(ProxyError::RateLimited);
+            }
             return Err(ProxyError::Unauthorized);
         }
+    }
+
+    if !state.rate_limiter.allow(state.config.rate_limit_per_minute) {
+        Metrics::inc(&state.metrics.rate_limited_total);
+        warn!(path = %path, "proxy rate limit exceeded");
+        return Err(ProxyError::RateLimited);
+    }
+
+    if !state
+        .client_rate_limiter
+        .allow(&client_key, state.config.rate_limit_per_client_per_minute)
+    {
+        Metrics::inc(&state.metrics.client_rate_limited_total);
+        warn!(path = %path, client = %client_key, "per-client rate limit exceeded");
+        return Err(ProxyError::ClientRateLimited);
     }
 
     let limited_body = Limited::new(body, state.config.max_body_bytes);
@@ -555,6 +568,11 @@ async fn proxy_handler(
         Err(_) => return Err(ProxyError::Timeout),
         Ok(Err(error)) => {
             Metrics::inc(&state.metrics.upstream_errors_total);
+            if error.downcast_ref::<LengthLimitError>().is_some()
+                || error.to_string().contains("length limit exceeded")
+            {
+                return Err(ProxyError::ResponseTooLarge);
+            }
             return Err(ProxyError::Upstream(error.to_string()));
         }
         Ok(Ok(collected)) => collected.to_bytes(),
@@ -655,6 +673,22 @@ fn connection_token_set(headers: &HeaderMap) -> HashSet<String> {
         .collect()
 }
 
+fn is_allowed_path(path: &str) -> bool {
+    if !(path.starts_with("/api/") || path.starts_with("/.well-known/")) {
+        return false;
+    }
+    if path.contains('\\') {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+}
+
 fn should_forward_request_header(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
     if connection_tokens.contains(name.as_str()) {
         return false;
@@ -709,7 +743,7 @@ fn should_forward_response_header(name: &HeaderName, connection_tokens: &HashSet
 
 #[cfg(test)]
 mod tests {
-    use super::PerClientRateLimiter;
+    use super::{is_allowed_path, PerClientRateLimiter};
 
     #[test]
     fn per_client_buckets_are_independent() {
@@ -720,5 +754,18 @@ mod tests {
         assert!(limiter.allow("ip:127.0.0.1", 1));
         assert!(!limiter.allow("ip:127.0.0.1", 1));
         assert!(limiter.allow("anything", 0));
+    }
+
+    #[test]
+    fn path_allowlist_rejects_traversal() {
+        assert!(is_allowed_path("/api/query"));
+        assert!(is_allowed_path("/.well-known/dkg"));
+        assert!(!is_allowed_path("/other"));
+        assert!(!is_allowed_path("/api/../admin"));
+        assert!(!is_allowed_path("/api/./admin"));
+        assert!(!is_allowed_path("/api/%2e%2e/admin"));
+        assert!(!is_allowed_path("/api/%2E/admin"));
+        assert!(!is_allowed_path("/api/%2fadmin"));
+        assert!(!is_allowed_path("/api/foo\\bar"));
     }
 }

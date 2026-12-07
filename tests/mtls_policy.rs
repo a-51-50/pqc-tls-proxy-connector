@@ -187,8 +187,9 @@ async fn mtls_accepts_trusted_client_and_rejects_anonymous_client() {
         .await
         .expect("bind mTLS");
     let addr = listener.local_addr().expect("mTLS addr");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
-        let _ = mtls::serve(listener, state, server_config, true).await;
+        let _ = mtls::serve(listener, state, server_config, true, shutdown_rx).await;
     });
 
     let trusted = client_config(
@@ -256,8 +257,9 @@ async fn mtls_rejects_revoked_client_certificate() {
         .await
         .expect("bind mTLS");
     let addr = listener.local_addr().expect("mTLS addr");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
-        let _ = mtls::serve(listener, state, server_config, true).await;
+        let _ = mtls::serve(listener, state, server_config, true, shutdown_rx).await;
     });
     let client = client_config(
         &ca,
@@ -310,8 +312,9 @@ async fn mtls_reloads_crl_without_restart() {
         .await
         .expect("bind mTLS");
     let addr = listener.local_addr().expect("mTLS addr");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
-        let _ = mtls::serve(listener, state, server_config, true).await;
+        let _ = mtls::serve(listener, state, server_config, true, shutdown_rx).await;
     });
 
     let client_a = client_config(
@@ -374,8 +377,9 @@ async fn per_client_mtls_budget_is_keyed_by_certificate() {
         .await
         .expect("bind mTLS");
     let addr = listener.local_addr().expect("mTLS addr");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
-        let _ = mtls::serve(listener, state, server_config, true).await;
+        let _ = mtls::serve(listener, state, server_config, true, shutdown_rx).await;
     });
 
     let client_a = client_config(

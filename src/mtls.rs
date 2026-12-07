@@ -28,9 +28,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Debug)]
 pub struct ClientIdentity {
@@ -313,6 +314,7 @@ pub async fn serve(
     state: Arc<AppState>,
     server_config: Arc<ServerConfig>,
     client_auth_required: bool,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ProxyError> {
     let acceptor = TlsAcceptor::from(server_config);
     info!(
@@ -320,54 +322,77 @@ pub async fn serve(
         client_auth_required,
         "mTLS listener started"
     );
+    let mut connections = JoinSet::new();
     loop {
-        let (tcp, peer) = listener.accept().await.map_err(ProxyError::Io)?;
-        let acceptor = acceptor.clone();
-        let state = state.clone();
-        tokio::spawn(async move {
-            let tls = match acceptor.accept(tcp).await {
-                Ok(tls) => tls,
-                Err(error) => {
-                    debug!(%error, peer = %peer, "mTLS handshake failed");
-                    return;
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
                 }
-            };
-            if client_auth_required
-                && tls
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .map(|certificates| certificates.is_empty())
-                    .unwrap_or(true)
-            {
-                debug!(peer = %peer, "mTLS connection without a client certificate");
-                return;
             }
-            let fingerprint = tls
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certificates| certificates.first())
-                .map(|certificate| hex::encode(Sha256::digest(certificate.as_ref())));
-            let identity = ClientIdentity {
-                fingerprint,
-                peer_ip: peer.ip(),
-            };
-            let router = router(state);
-            let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                let mut request = request.map(Body::new);
-                request.extensions_mut().insert(identity.clone());
-                let mut router = router.clone();
-                async move { router.call(request).await.map_err(|error| match error {}) }
-            });
-            if let Err(error) = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(tls), service)
-                .await
-            {
-                debug!(%error, peer = %peer, "mTLS connection closed");
+            accepted = listener.accept() => {
+                let (tcp, peer) = accepted.map_err(ProxyError::Io)?;
+                let acceptor = acceptor.clone();
+                let state = state.clone();
+                connections.spawn(async move {
+                    let tls = match acceptor.accept(tcp).await {
+                        Ok(tls) => tls,
+                        Err(error) => {
+                            debug!(%error, peer = %peer, "mTLS handshake failed");
+                            return;
+                        }
+                    };
+                    if client_auth_required
+                        && tls
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .map(|certificates| certificates.is_empty())
+                            .unwrap_or(true)
+                    {
+                        debug!(peer = %peer, "mTLS connection without a client certificate");
+                        return;
+                    }
+                    let fingerprint = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certificates| certificates.first())
+                        .map(|certificate| hex::encode(Sha256::digest(certificate.as_ref())));
+                    let identity = ClientIdentity {
+                        fingerprint,
+                        peer_ip: peer.ip(),
+                    };
+                    let router = router(state);
+                    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                        let mut request = request.map(Body::new);
+                        request.extensions_mut().insert(identity.clone());
+                        let mut router = router.clone();
+                        async move { router.call(request).await.map_err(|error| match error {}) }
+                    });
+                    if let Err(error) = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await
+                    {
+                        debug!(%error, peer = %peer, "mTLS connection closed");
+                    }
+                });
             }
-        });
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
     }
+    let drained = tokio::time::timeout(crate::SHUTDOWN_DRAIN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        warn!(
+            timeout_secs = crate::SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+            "mTLS drain timed out; closing remaining connections"
+        );
+    }
+    Ok(())
 }
 
 fn load_certificates(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>, ProxyError> {

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn build_state(config: ProxyConfig) -> Result<Arc<AppState>, ProxyError> {
     let target = UpstreamTarget::from_url(&config.upstream)?;
@@ -65,11 +65,27 @@ pub async fn serve(config: ProxyConfig) -> Result<(), ProxyError> {
         if state.config.allow_legacy_tls {
             warn!("legacy TLS fallback is enabled; only use this for a bounded migration window");
         }
-        let server = mtls::serve(listener, state, server_config, client_auth_required);
-        return tokio::select! {
-            result = server => result,
-            _ = shutdown_signal() => {
-                warn!("shutdown requested; mTLS listener stopped accepting connections");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server = mtls::serve(
+            listener,
+            state,
+            server_config,
+            client_auth_required,
+            shutdown_rx,
+        );
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut server => return result,
+            _ = shutdown_signal() => {}
+        }
+        let _ = shutdown_tx.send(true);
+        return match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut server).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                    "mTLS graceful shutdown timed out; closing remaining connections"
+                );
                 Ok(())
             }
         };

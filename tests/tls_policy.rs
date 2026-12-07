@@ -194,6 +194,15 @@ async fn start_upstream_with_cert(
                                 .expect("job"),
                         );
                     }
+                    if path.contains("/oversized-response") {
+                        return Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(Full::new(Bytes::from(vec![b'x'; 4096])))
+                                .expect("oversized"),
+                        );
+                    }
                     let response = format!("upstream:{}:{}:{}", method, path, body.len());
                     Ok::<_, Infallible>(
                         hyper::Response::builder()
@@ -1341,4 +1350,19 @@ async fn oversized_request_body_is_rejected() {
     );
     let response = raw_request(proxy, &request).await;
     assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+}
+
+#[tokio::test]
+async fn oversized_upstream_response_maps_to_stable_code() {
+    let upstream = start_upstream(true, false).await;
+    let (proxy, _dir, _handle) =
+        start_proxy(&upstream, false, Some("test-token"), None, 1024, None).await;
+    let request =
+        "GET /api/oversized-response HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let response = raw_request(proxy, request).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(
+        response.contains("UPSTREAM_RESPONSE_TOO_LARGE"),
+        "{response}"
+    );
 }
